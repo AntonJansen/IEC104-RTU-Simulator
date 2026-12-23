@@ -49,6 +49,14 @@
 # *****************************************************
 #                       Imports
 # ------------------------------------------------------
+# Fork fix (Linux / Python 3.14): this program uses several busy-wait spin threads
+# (e.g. "while not programstarted: pass"). With the default GIL switch interval
+# (5 ms) those spinners can starve the main thread of GIL acquisition, so startup
+# hangs before the RTU listening ports are opened. A smaller switch interval makes
+# GIL handoff frequent enough for the main thread (tkinter) to progress. Harmless
+# on Windows.
+import sys
+sys.setswitchinterval(0.001)
 import tkinter as tk
 from tkinter import ttk
 from tkinter.font import Font
@@ -825,6 +833,7 @@ def indexthread (self):
 	while True:
 		if exitprogram:
 			break
+		sleep(0.005)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		if self.indextime != indextime:
 			self.indextime=indextime
 			if not self.dataactive:
@@ -888,6 +897,7 @@ def githread (self):
 	while True:
 		if exitprogram:
 			break
+		sleep(0.005)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		if not self.dataactive:
 			self.sendgi=0
 		if self.sendgi:
@@ -931,6 +941,7 @@ def cmdthread (self):
 	while True:
 		if exitprogram:
 			break
+		sleep(0.005)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		if not self.dataactive:
 			self.cmdvalue=0
 			self.cmdtype=0
@@ -974,6 +985,7 @@ def readpacketthread (self):
 	while True:
 		if exitprogram:
 			break
+		sleep(0.005)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		if self.initialize:
 			self.logfhw.write(str(datetime.now()) + ' : Initialized ..\n')
 			self.initialize=0
@@ -1011,6 +1023,7 @@ def ntpthread():
 	while True:
 		if exitprogram:
 			break
+		sleep(0.005)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		for server in ntpserver:
 			epoch_time = gettime_ntp(server)
 			if epoch_time is not None:
@@ -1154,7 +1167,7 @@ class iec104thread (threading.Thread):
 		ready_to_read=[]
 		# wait until starting all threads.
 		while not programstarted:
-			pass
+			sleep(0.01)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		while True:
 			while self.waitrestart:
 				pass

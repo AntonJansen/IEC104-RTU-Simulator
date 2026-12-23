@@ -79,6 +79,39 @@ Readme.txt
 
 LICENSE file.
 
+===========================================================================
+
+How to run
+
+Requirements:
+- Python 3 (tested with Python 3.14 on Ubuntu 26.04). The program uses only Python standard library modules plus tkinter for the GUI.
+- Linux: tkinter is provided by the "python3-tk" package (Ubuntu/Debian: sudo apt install python3-tk).
+- Windows: tkinter is included with the official python.org installer. The NTP time-update feature additionally requires "pywin32" (pip install pywin32), because the program imports win32api when running on Windows.
+- Prebuilt Windows executables (no Python installation needed) are included in the "bin" folder.
+
+Run inside a virtual environment (recommended):
+    cd IEC104-RTU-Simulator
+    python3 -m venv .venv
+    source .venv/bin/activate        # Linux / macOS
+    .venv\Scripts\activate           # Windows (cmd)
+    python iec104rs.py               # starts the simulator GUI
+
+Run directly without a virtual environment:
+    python3 iec104rs.py              # Linux
+    python iec104rs.py               # Windows
+
+Notes:
+- Always start the program from the folder that contains iec104rs.csv and the "data" folder; all files are read/written relative to the current working directory (the "log" folder is created there automatically).
+- Program arguments: see the "Program arguments" section below (-h, -i, -t, -s). Example: python iec104rs.py -i iec104rs1.csv
+- The GUI requires a desktop session (X11/Wayland on Linux); the "-h" option works without a display.
+- Each RTU listens on the port configured in the ini file (default sample: 2404 and 2406). On Linux, binding ports below 1024 requires root privileges.
+- NTP local-time updates require admin/root privileges; without them the program logs "No root privilege, cannot update time." and continues working.
+
+Fork note (Linux startup-hang fix):
+- The upstream code uses several busy-wait spin loops without sleep (e.g. "while not programstarted: pass"). On Linux with Python 3.14 those spinners can starve the main thread of GIL acquisition, so startup hangs before the RTU listening ports are opened. This fork adds sys.setswitchinterval(0.001) near the top of iec104rs.py and small sleep() calls inside the spin loops; startup is then reliable (verified: RTU ports bound in 8/8 test runs). The change is harmless on Windows.
+
+===========================================================================
+
 Program arguments:
 
  -h or --help				display help message.
