@@ -1511,8 +1511,17 @@ for argname, argvalue in options:
 
 # create GUI
 window = tk.Tk()
+myFont = Font(family="Courier New", size=10)
+# fork fix: scale the grid unit and window geometry with the display scale factor
+# so widgets are never smaller than their text on HiDPI displays (e.g. Xft.dpi=192).
+# Baseline: Courier New 10 pt has ~16 px linespace at 96 dpi (the original design
+# point); the scale stays 1.0 there (Windows look unchanged) and becomes ~2.0 at
+# 192 dpi, doubling every cell minimum and the window size proportionally.
+_grid_scale = max(1.0, myFont.metrics('linespace') / 16.0)
+_gridunit = int(10 * _grid_scale + 0.999)  # ceil -> grid cell minimum in px
+_gscale = _gridunit / 10.0
 #window.geometry("1270x670+0+0")
-window.geometry("1235x630+0+0")
+window.geometry(f"{int(1235*_gscale)}x{int(630*_gscale)}+0+0")
 #window.state('zoomed')
 window.resizable(False, False)
 window.title("IEC-104 RTU Simulator")
@@ -1520,8 +1529,8 @@ listcol=[]
 listrow=[]
 listcol.extend(range(128))
 listrow.extend(range(72))
-window.rowconfigure(listrow, minsize=10, weight=1)
-window.columnconfigure(listcol, minsize=10, weight=1)
+window.rowconfigure(listrow, minsize=_gridunit, weight=1)
+window.columnconfigure(listcol, minsize=_gridunit, weight=1)
 
 tab_parent = ttk.Notebook(window)
 
@@ -1534,13 +1543,11 @@ tab_parent.add(tab_textbox, text="Tab2: Log files and data edit")
 #tab_parent.pack(expand=1, fill='both')
 tab_parent.grid(row=3, column=1,columnspan=127,rowspan=64,sticky="nsew")
 
-tab_canvas.rowconfigure(listrow, minsize=10, weight=1)
-tab_canvas.columnconfigure(listcol, minsize=10, weight=1)
+tab_canvas.rowconfigure(listrow, minsize=_gridunit, weight=1)
+tab_canvas.columnconfigure(listcol, minsize=_gridunit, weight=1)
 
-tab_textbox.rowconfigure(listrow, minsize=10, weight=1)
-tab_textbox.columnconfigure(listcol, minsize=10, weight=1)
-
-myFont = Font(family="Courier New", size=10)
+tab_textbox.rowconfigure(listrow, minsize=_gridunit, weight=1)
+tab_textbox.columnconfigure(listcol, minsize=_gridunit, weight=1)
 
 dt=str(datetime.now())
 lbl_startedat = tk.Label(master=window,relief=tk.GROOVE, borderwidth=3, fg='blue', text=f'Started at: {dt}')

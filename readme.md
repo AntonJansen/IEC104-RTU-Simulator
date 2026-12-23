@@ -110,6 +110,9 @@ Notes:
 Fork note (Linux startup-hang fix):
 - The upstream code uses several busy-wait spin loops without sleep (e.g. "while not programstarted: pass"). On Linux with Python 3.14 those spinners can starve the main thread of GIL acquisition, so startup hangs before the RTU listening ports are opened. This fork adds sys.setswitchinterval(0.001) near the top of iec104rs.py and small sleep() calls inside the spin loops; startup is then reliable (verified: RTU ports bound in 8/8 test runs). The change is harmless on Windows.
 
+Fork note (HiDPI UI scaling fix):
+- The GUI sizes its grid cells with a fixed 10 px minimum and a fixed 1235x630 window, which is smaller than the text on high-DPI displays (e.g. Linux Xft.dpi=192): buttons, headers and input fields were clipped because the cells did not scale with the font. This fork derives a display scale factor from the font's linespace (Courier New 10 pt is ~16 px at 96 dpi, the original design point) and scales the grid-cell minimums and the window geometry by it. On 96-dpi displays (typical Windows) the scale is 1.0 and the look is unchanged; on 2x displays everything scales proportionally so all widget text fits.
+
 ===========================================================================
 
 Program arguments:
