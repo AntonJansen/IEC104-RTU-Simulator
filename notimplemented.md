@@ -1,257 +1,440 @@
 # IEC 60870-5-104 — unimplemented and non-standard areas of `iec104rs.py`
 
-This document lists the IEC 60870-5-104 server (RTU/slave) features that the
-`iec104rs.py` simulator does **not** implement, implements non-standardly, or
-implements only loosely. Every item was established **empirically** against a
-live simulator instance by the pytest conformance suite in `tests/`
-(run with `.venv/bin/python -m pytest`; the pinning test is cited for each
-behaviour).
+This document lists the IEC 60870-5-104 server (RTU/controlled station)
+features that the `iec104rs.py` simulator does **not** implement, or implements
+in a way that is inconsistent with the standard.
 
-Two categories are separated:
+Basis of the findings:
 
-* **A. True spec gaps** — required (or clearly implied) by IEC 60870-5-104
-  but missing or broken.
-* **B. Intentional design choices** — deviations that are deliberate trade-offs
-  of this simulator (reactive-only supervision, single connection, etc.).
+* Items that cite a test are covered by the pytest conformance suite in
+  `tests/`, which runs against a live simulator instance (see section E).
+* Items without a citation come from code review. Those marked **[checked]**
+  were also reproduced by feeding crafted frames to the simulator's functions
+  in memory.
+* The full text of the standard was **not** available. The expected behaviour
+  was checked against public sources, and every deviation has a grade:
+
+| Grade | Basis |
+|-------|-------|
+| **[S]** | published extracts of the standard or its conformance test specification (sources 1-2) |
+| **[I]** | independent public documentation or implementations agree; clause text not seen (sources 3-9) |
+| **[U]** | plausible, but no source confirms it; verify against the standard |
+
+Section F lists the sources and the clauses to check.
+
+Sections:
+
+* **A. Deviations** — behaviour that contradicts IEC 60870-5-104 or the
+  IEC 60870-5-101 / 60870-5-5 rules it builds on.
+* **B. Missing features, options and open points** — absent functionality,
+  optional behaviour, and points that could not be confirmed as deviations.
+* **C. Conformant behaviour**
+* **D. Related bug** — not a protocol rule, but visible to the control station.
+* **E. Tests**
+* **F. Sources**
 
 ---
 
-## A. True spec gaps
+## A. Deviations
 
-### A.1 No supervision timers t1 / t2 / t3
+### Connection layer (APCI)
 
-IEC 60870-5-104 defines three timeout timers; none is implemented:
+#### A.1 No t1 supervision; idle connections are dropped untested
 
-| Timer | Purpose (per spec) | Simulator behaviour |
-|-------|--------------------|--------------------|
-| **t1** | timeout for send/confirm acknowledgement of outstanding I-frames | absent — the server tracks an unacknowledged-send counter (`k` window) but never times out; it simply stalls transmission until *any* inbound frame arrives (see B.4) |
-| **t2** | timeout for acknowledging received I-frames (faming: send S-frame when outstanding) | absent — received I-frames increment an internal RX counter but no S-frame is ever emitted proactively; inbound S-frames from the master are silently ignored (`tests/test_01_apci.py::test_master_s_frames_are_ignored_without_response`) |
-| **t3** | test-frame supervision of an idle TCP connection | absent — the server never sends TESTFR act on its own (`tests/test_05_flowcontrol.py::test_server_never_initiates_testfr`); an idle TCP connection is instead torn down by the non-standard `tdisconnect` timer (init-file column 6, `tests/test_05_flowcontrol.py::test_idle_disconnect`) |
+**[S]** for t1 (source 1); **[I]** for t3 (sources 3, 5).
 
-The only code references to t1/t2/t3 are comments (`iec104rs.py` lines 1081,
-1115, 1181) that conflate the idle-disconnect timer with t3; no timer object
-or timeout logic exists.
+| Timer | Purpose | Simulator behaviour |
+|-------|---------|---------------------|
+| **t1** | close the connection when a sent I-frame or TESTFR act is not acknowledged in time | absent — when the `k` window is full, transmission stalls until any frame arrives (see A.2) |
+| **t2** | latest time to acknowledge received I-frames | absent, with little practical effect: every handled I-frame is answered at once with an I-frame (carrying N(R)) or an S-frame |
+| **t3** | send TESTFR act on an idle connection | absent — the server never sends TESTFR act (`tests/test_05_flowcontrol.py::test_server_never_initiates_testfr`) |
 
-### A.2 No receive-sequence-number validation
+Instead of t3 supervision, the server closes the connection after
+`tdisconnect` seconds without traffic (`iec104rs.py` lines 1181-1187, init-file
+column "idletime", default 60;
+`tests/test_05_flowcontrol.py::test_idle_disconnect`). Both received and sent
+frames restart this timer (lines 272 and 320).
 
-Per the spec the receiver must check the N(S) of every received I-format
-APDU and react to errors. The simulator only extracts the first control octet
-to decide "is this I-format" (`seqnotxlsb & 1`, `iec104rs.py` lines 375,
-414-415) and increments its own RX counter (`incseqno(self, 'RX')`) — the
-N(S) value of the received frame is **never compared** against anything.
-Duplicate, missing, out-of-order or arbitrarily numbered I-frames are all
-accepted (`tests/test_01_apci.py::test_duplicate_rx_sequence_numbers_not_rejected`).
+The missing t1 is the clear deviation: when t1 expires, the station must close
+the connection. For t3 the sources say that both stations *may* send test
+frames, so never sending TESTFR act is not necessarily a violation. Closing an
+idle connection without testing it first does not appear in the state diagram.
 
-### A.3 No quality descriptor (QDS) handling
+The readme documents the missing TESTFR act and the idle disconnect as
+intentional: the simulator is used to measure the master's test-frame period.
+The server does answer a received TESTFR act correctly.
 
-Every monitoring frame the server transmits carries a hardcoded `qds = 0`
-(`iec104rs.py` lines 635, 642, 650, 657 and the analogous `sendtelegramind`
-branches). Consequences:
+#### A.2 N(R) is ignored; any frame releases the `k` window [checked]
 
-* no *invalid*, *blocked*, *overflow*, *top-of-range* or *local override*
-  quality indication can ever be produced;
-* QDS octets in received frames are ignored.
+**[I]** (sources 5, 7)
 
-Pinned by `tests/test_06_unsupported.py::test_quality_descriptors_are_always_zero`.
+The server stops sending after `k` unacknowledged I-frames, but every received
+frame resets the counter to 0 (`iec104rs.py` lines 269-271), including TESTFR
+and frames whose N(R) acknowledges nothing. Only N(R) in I- and S-frames should
+release the window. An invalid N(R) is not detected either. Stall and resume
+are shown by `tests/test_05_flowcontrol.py::test_k_stall_and_resume`.
 
-### A.4 Unimplemented TypeIDs (generic S-ACK fallback)
+S-frames from the master get no reply, which is correct
+(`tests/test_01_apci.py::test_master_s_frames_are_ignored_without_response`),
+but they do reset the counter like any other frame.
 
-Received ASDUs whose TypeID is not one of the handled set fall through to a
-generic branch that answers with an S-format frame and logs
-`"Acknowledged TypeID: X without further action"` (`iec104rs.py` lines
-590-595). Verified non-processed TypeIDs
-(`tests/test_06_unsupported.py::test_server_survives_unsupported_types_and_still_serves_gi`):
+#### A.3 N(S) is not validated [checked]
 
-* **101, 102** — counter-read / read command directions,
-* **105, 107** — time-related command directions,
-* **5, 7, 30** — further monitoring/command TypeIDs of the standard table,
-* **200** — arbitrary/unknown TypeID probe.
+**[I]** (source 7)
 
-Handled TypeIDs (for contrast): monitoring 1/3/9/11/13 (per IO-database
-configuration), commands 45/46/47 (C_SC/C_DC/C_RC_NA_1) and 58/59/60
-(C_*_TA_1), control 100 (C_IC_NA_1 general interrogation) and 103 (C_CS_NA_1
-clock sync), plus the U-format functions STARTDT/STOPDT/TESTFR.
+The server only increments its own receive counter (`iec104rs.py` lines
+413-415) and never compares it with the received N(S). Duplicate, missing and
+out-of-order I-frames are accepted
+(`tests/test_01_apci.py::test_duplicate_rx_sequence_numbers_not_rejected`).
+A sequence error should close the connection.
 
-### A.5 Non-standard "end of initialization" marker frame
+#### A.4 I-frames are processed before STARTDT [checked]
 
-On the **first** STARTDT act of a connection the server emits a bespoke frame
-(`iec104rs.py` line 388):
+**[S]** (source 1)
 
-```
-68 0E 00 00 00 00 | 46 01 04 00 <RTU-no, 2 octets LE> 00 00 00 00
-```
+Monitoring data is correctly held back until STARTDT act
+(`tests/test_02_gi.py::test_gi_without_startdt_suppresses_monitoring_data`),
+but received I-frames are still processed and answered while the connection is
+stopped. GI and clock sync get an ACTCON, and commands get ACTCON/ACTTERM. For
+GI, no data or ACTTERM follows. In the stopped state only U-frames are allowed;
+an I-frame or an S-frame must close the connection. The server closes it for
+neither.
 
-* TypeID **0x46** (= 70 decimal) has no standard meaning in this role —
-  standard IEC 104 has no dedicated "end of initialization" ASDU type; GI
-  completion is signalled by the COT sequence of the interrogation response.
-* The ASDU is **10 octets — one beyond the standard 9-octet overhead** for a
-  C_IC_NA_1-shaped frame (type, VSQ, COT(2), CA(2), IOA(3)): the trailing
-  address/IOA region carries 4 octets instead of 3.
-* The same +1-octet anomaly applies to the C_IC_NA_1 act-con / act-term echo
-  frames the server emits for a general interrogation.
+#### A.5 STOPDT is confirmed too early
 
-Pinned by `tests/test_01_apci.py::test_first_startdt_emits_nonstandard_init_marker`,
-`tests/test_01_apci.py::test_repeated_startdt_does_not_repeat_init_marker`
-(only the first STARTDT per connection triggers it) and
-`tests/test_06_unsupported.py::test_gi_marker_frames_carry_one_extra_octet`.
-A standard-compliant control station will see an unknown TypeID here.
+**[S]** (source 1)
 
-### A.6 No COT / qualifier-of-command validation
+STOPDT act is answered immediately (`iec104rs.py` lines 406-412;
+`tests/test_01_apci.py::test_stopdt_act_con_and_suppresses_data_transmission`):
 
-The COT octet of received frames is never validated: GI activation, clock sync
-and commands are processed (or rejected on CA grounds only) irrespective of the
-COT value sent — arbitrary COTs are accepted
+* it does not wait until its outstanding I-frames are acknowledged (the
+  "pending unconfirmed stopped" state is missing);
+* `dataactive` is cleared only after the con is sent, so the GI, index and
+  command threads can still send an I-frame after STOPDT con.
+
+#### A.6 TCP segmentation breaks framing [checked]
+
+**[I]** — follows from TCP being a byte stream rather than from a specific IEC 104
+rule.
+
+`readdata()` (`iec104rs.py` lines 253-279) assumes that each `recv()` returns
+exactly the requested octets. TCP does not guarantee that:
+
+* a split APDU body is parsed truncated, and its remainder is read as the next
+  header;
+* a header that arrives without its body closes the connection;
+* a lone `0x68`, or a stream misaligned by one octet, raises an uncaught
+  exception (`IndexError` / `TypeError`) that ends the RTU's connection thread.
+
+#### A.7 Malformed frames end the receive thread [checked]
+
+**[S]** for the maximum length of 253 (source 2). Ending the thread is a
+robustness defect; the prescribed reaction to a malformed frame was not found.
+
+APDU length (4-253) and ASDU length are not validated. The following raise
+`ValueError` in `readpacket()` and end the RTU's `readpacketthread`:
+
+* an APDU with length 0;
+* an I-frame without an ASDU;
+* a time-tagged command (58/59/60) without its CP56Time2a field
+  (`tests/test_06_unsupported.py::test_ta_command_without_time_tag_payload_kills_rx_thread`,
+  marked xfail).
+
+The thread is not recreated on reconnect or by the GUI "Restart" button. The
+RTU still accepts connections but no longer answers, until the whole program
+is restarted.
+
+#### A.8 Old frames can affect a new connection
+
+**[S]** (source 2: N(S) and N(R) start at 0 on every new connection)
+
+The receive buffer is not cleared on disconnect. I-frames still queued from the
+previous connection are processed afterwards and can increment the receive
+counter after its reset, so N(R) on the new connection may not start at 0.
+
+### ASDU handling
+
+#### A.9 Unsupported requests get no negative reply [checked]
+
+**[I]** (sources 3, 5, 7). Source 2 confirms that COT 44-47 exist and are sent only
+by the controlled station.
+
+ASDUs with an unsupported TypeID or a non-matching common address get only an
+S-frame, and the log line `Acknowledged TypeID: X without further action`
+(`iec104rs.py` lines 590-595;
+`tests/test_06_unsupported.py::test_server_survives_unsupported_types_and_still_serves_gi`).
+Not supporting a type is allowed, but the request should be returned with
+P/N = 1 and one of these causes:
+
+| COT | Meaning |
+|-----|---------|
+| 44 | unknown type identification |
+| 45 | unknown cause of transmission |
+| 46 | unknown common address |
+| 47 | unknown information object address |
+
+The server never sends any of them.
+
+#### A.10 Cause of transmission is not validated [checked]
+
+**[I]** (sources 3, 7, 8)
+
+The COT of received frames is never checked
 (`tests/test_02_gi.py::test_gi_cot_value_is_not_validated`,
 `tests/test_03_clocksync.py::test_clocksync_cot_value_is_not_validated`,
 `tests/test_04_commands.py::test_sco_cot_and_qualifier_bits_not_validated`).
-Select-before-execute is likewise not enforced as a state machine: the select
-bit only changes which confirmation frames are echoed
-(`tests/test_04_commands.py::test_sco_select_before_execute`); the server
-never refuses an execute without a preceding select.
+Consequences:
 
-### A.7 Clock-sync command ignores the received time
+* **A deactivation (COT 8) with the execute bit set executes the command** and
+  is answered with ACTCON/ACTTERM. Supporting deactivation is optional, but it
+  must never execute: the reply should be DEACTCON (COT 9), or a negative reply
+  if it is not supported.
+* The test bit (`0x80` in the COT octet) is ignored. It marks ASDUs that are not
+  meant to control the process, but the simulator executes them, and the bit is
+  missing from the reply.
 
-A C_CS_NA_1 (103) frame is answered with act-con/act-term frames carrying the
-**server's own** CP56Time2a clock; the time value contained in the master's
-frame is discarded — the RTU clock is never set from the command
+#### A.11 Originator address leaks into other traffic [checked]
+
+**[I]** for GI responses (source 3); **[U]** for the value 0 in spontaneous data.
+
+The originator address of the last received I-frame is stored per RTU
+(`iec104rs.py` line 416) and used in everything sent afterwards. Echoing it in
+the reply to that request is correct. However:
+
+* spontaneous data carries the last requester's address, although that
+  controlling station did not request it (0 would be expected);
+* a request that arrives during a GI changes the address in the remaining GI
+  responses.
+
+### Interrogation, clock and values
+
+#### A.12 GI qualifier is ignored [checked]
+
+**[I]** (sources 3, 6)
+
+A group interrogation (QOI 21-36) is confirmed with QOI 20 and answered as a
+full station interrogation with COT 20, instead of the requested group with
+COT 21-36. Supporting groups is optional, but an unsupported group should not be
+confirmed positively as a different request.
+
+#### A.13 GI does not report the current state
+
+**[I]** (sources 4, 5: an interrogation returns the actual values)
+
+There is no process image. GI always sends the values from the CSV file, so
+after a command it contradicts the status that was just reported. Index sends
+replay the CSV values too. RCO feedback on a measured value is also the static
+CSV value
+(`tests/test_04_commands.py::test_rco_execute_feedback_replays_static_configured_value`).
+
+#### A.14 Clock sync is confirmed but not applied [checked]
+
+**[I]** (sources 6, 7)
+
+C_CS_NA_1 (103) is answered with one positive ACTCON that carries the server's
+own clock. The received time is only logged
 (`tests/test_03_clocksync.py::test_clocksync_server_ignores_received_time`).
-The simulator's time source is the host clock / optional NTP (`ntp_server`
-init rows), not the control station.
+The time source is the host clock, optionally set through NTP. The station has
+to update its clock before it confirms; the reference implementation sends a
+negative ACTCON when it does not. Supporting clock sync is optional.
 
-### A.8 No input validation — malformed frames can kill the packet processor
+Which time the ACTCON should contain (the received time, or the station's own
+time) is **[U]**.
 
-Frame decoding is fixed-offset hex-string slicing with no length or bounds
-checks. The most visible crash: the C_*_TA_1 branches (58/59/60) index into
-the received CP56Time2a payload unconditionally when logging
-(`iec104rs.py` lines 513-517 and the analogous 538+/564+ branches); a command
-frame **without** the CP56 payload raises `ValueError: invalid literal for
-int() with base 16: ''` and **kills the readpacketthread**, after which the
-server stops responding on that connection entirely. Pinned as a documented
-robustness gap by `tests/test_06_unsupported.py::test_ta_command_without_time_tag_payload_kills_rx_thread`
-(xfail — fails by design today).
+#### A.15 Normalized values use the wrong scale [checked]
 
-Related cosmetic bug in the same branches: the CP56 fields are read back from
-the frame at inconsistent offsets (`iec104rs.py` line 517 reads the month
-octet as "minutes", the year octet as "day", etc.), so the log lines for TA
-commands show garbled timestamps. Log-only; the protocol responses are
-unaffected.
+**[I]** (sources 7, 9)
 
-### A.9 No process image — command feedback replays static configuration
+M_ME_NA_1 / M_ME_TD_1 values are calculated as `int(value * 32767)`. The
+scale factor should be 32768: 0.5 gives 16383 instead of 16384, and -1 gives
+-32767 instead of -32768.
 
-Commands have no effect on any process image: RCO feedback replays the
-**statically configured IO-database value** for the addressed IOA
-(`tests/test_04_commands.py::test_rco_execute_feedback_replays_static_configured_value`),
-and SPI/DPI feedback rows always yield qualifier value `0x03` regardless of the
-command issued. There is no point-on-change emulation, no counting, no
-regulating-step position tracking.
+### Commands
 
-### A.10 Further monitoring/command directions absent
+#### A.16 Invalid commands are confirmed positively [checked]
 
-Beyond A.4: no bootstrapping/binary-load-transfer commands, no file transfer,
-no parameter monitoring (P_ME/P_BC family), no interrogation variants beyond
-the single C_IC_NA_1, no counter interrogation responses, no error-suppression
-(EH1/EH2/EH3) processing, no time-barrier synchronisation beyond the reactive
-clock-sync reply of A.7.
+**[I]** (sources 5, 7): unknown IOAs and mismatched command types are refused with
+COT 47, and DCO states 0 and 3 are rejected.
 
----
+* The IOA is not looked up before confirming: an unknown IOA gets positive
+  ACTCON/ACTTERM.
+* The command type is not compared with the type configured for that IOA.
+* The invalid states 0 and 3 are accepted for DCO, and RCO follows the same
+  unchecked path. State 0 also raises `OverflowError` and ends the RTU's
+  command thread when the status point has type 1, 3 or 30.
 
-## B. Intentional design choices (deviations by design)
+#### A.17 Command feedback has wrong values for types 1 and 3 [checked]
 
-### B.1 TESTFR supervision is reactive-only
+**[I]** (source 9: double-point 1 = off, 2 = on, 0 = intermediate,
+3 = indeterminate)
 
-The server answers a received TESTFR act with TESTFR con (and logs the minimum
-period), but never initiates TESTFR act itself
-(`tests/test_05_flowcontrol.py::test_server_never_initiates_testfr`). Idle
-connection supervision is delegated to the `tdisconnect` timer (B.2). A
-standard-compliant control station that relies on server-initiated TESTFR for
-link supervision will never see one.
+For status points without a time tag, the wrong octet is sent after a command
+(`iec104rs.py` lines 747-757):
 
-### B.2 Idle disconnect timer instead of t3 supervision
+| Status type | OFF sent as | ON sent as | Result |
+|-------------|-------------|------------|--------|
+| 1 (SPI) | `0x00` | `0x03` | ON sets a reserved bit |
+| 3 (DPI) | `0x00` | `0x03` | OFF reads as intermediate and ON as indeterminate; should be `0x01` / `0x02` |
+| 30 (SPI, time tag) | `0x00` | `0x01` | correct |
+| 31 (DPI, time tag) | `0x01` | `0x02` | correct |
 
-After `tdisconnect` seconds (init-file column 6; the simulator's own comment
-at line 1746 calls the column "idletime", its attribute name is `tdisconnect`)
-without *any* received data, the server closes the TCP connection and
-re-initialises state (`iec104rs.py` lines 1181-1183). The next connection
-starts fresh (`tests/test_05_flowcontrol.py::test_idle_disconnect`). This is
-a non-standard replacement for t3 test-frame supervision.
+#### A.18 Time-tagged commands are not mirrored [checked]
 
-### B.3 Single control connection
+**[I]** for mirroring commands in general (sources 3, 8); **[U]** for the time tag
+specifically.
 
-Exactly one control connection is accepted per RTU; a second connection is
-refused while the first is attached, and the listener re-opens after the
-client disconnects (`tests/test_05_flowcontrol.py::test_single_connection_limit`).
-IEC 104 does not mandate a connection count — this is a design limitation
-(e.g. no redundancy pair possible).
-
-### B.4 `k`-window flow control without acknowledgement accounting
-
-The server stops sending I-frames after `k` unacknowledged ones (init-file
-column 5) — standard flow-control *intent* — but the "acknowledgement"
-accounting is loose: **any** received frame resets the outstanding counter
-(including unsolicited S-frames, commands or U-frames), and there is no
-per-frame acknowledgement tracking, no S-frame validation and no t2 faming
-(see A.1). A GI burst therefore completes only while the master keeps sending
-something (`tests/test_05_flowcontrol.py::test_k_stall_and_resume`).
-
-### B.5 STARTDT gating of monitoring data (standard-conpliant, with one leak)
-
-Monitoring transmission is gated by `dataactive`, set by STARTDT act —
-standard-conpliant gating (`tests/test_02_gi.py::test_gi_without_startdt_suppresses_monitoring_data`).
-**Leak:** command/GI confirmation I-frames (C_IC_NA_1 act-con/act-term echoes,
-the 0x46 marker of A.5) are emitted even without a preceding STARTDT act,
-which a strict gate interpretation would suppress.
-
-### B.6 STOPDT act handling
-
-STOPDT act (U-format `0x13`) is answered with the symmetric con (`0x23`) and
-triggers a full state re-initialisation (`initiate()`, `iec104rs.py` lines
-406-412); monitoring data is suppressed until a new STARTDT act
-(`tests/test_01_apci.py::test_stopdt_act_con_and_suppresses_data_transmission`).
-The U-format exchange itself is standard-conpliant.
-
-### B.7 Broadcast CA 0xFFFF accepted for GI and clock sync
-
-C_IC_NA_1 and C_CS_NA_1 addressed to CA 0xFFFF are honoured
-(`tests/test_02_gi.py::test_gi_broadcast_ca_ffff_is_accepted`,
-`tests/test_03_clocksync.py::test_clocksync_broadcast_ca_ffff_is_accepted`),
-while command types require the exact CA. Reasonable design choice, noted for
-completeness.
-
-### B.8 Originator address echo
-
-The server copies the OA octet of the last received I-format frame into
-`self.org` (`iec104rs.py` line 416) and echoes it in subsequent responses —
-it does not configure or validate originators.
+ACTCON/ACTTERM for types 58/59/60 carry the server's current time instead of
+the time tag received in the command. Replies are described as copies of the
+command in which only the cause and the P/N bit change.
 
 ---
 
-## C. Verified conformant behaviour (for contrast)
+## B. Missing features, options and open points
 
-The conformance suite verifies the following as working per spec: APCI
-framing (start byte 0x68, length field, U/S/I formats), U-format function
-codes (STARTDT act/con 0x07/0x0B, STOPDT act/con 0x13/0x23, TESTFR act/con
-0x43/0x83), TX sequence numbering starting at N(S)=0 with ctrl octet 1 =
-lsb*2 / octet 2 = msb (`tests/test_01_apci.py::test_server_tx_sequence_numbers`),
-S-format fallback for unprocessed/unaddressed frames, CP56Time2a encoding
-(7 octets; milliseconds-of-minute carried as a full 16-bit value 0-59999,
-SU bit never set — `tests/test_03_clocksync.py::test_clocksync_cp56_layout_masks`,
-`tests/test_07_encodings.py::test_cp56_field_masks`), general interrogation
-(complete, ordered, untagged TypeIDs on the wire — `tests/test_02_gi.py`),
-command handling (act-con/act-term echo sequences — `tests/test_04_commands.py`),
-and the float32 (M_ME_NC_1) plus normalized/scaled (M_ME_NA_1/M_ME_NB_1)
-measured-value encodings (`tests/test_07_encodings.py::test_float32_encoding`,
-`tests/test_07_encodings.py::test_normalized_scaling_is_truncating`).
+### B.1 Unsupported types and functions
 
-## D. Reproducing all of the above
+Supported TypeIDs:
+
+* monitoring: 1, 3, 9, 11, 13 and, with CP56Time2a, 30, 31, 34, 35, 36;
+* end of initialization: 70;
+* commands: 45, 46, 47 and, with CP56Time2a, 58, 59, 60;
+* system commands: 100 (general interrogation), 103 (clock sync).
+
+Not supported, among others:
+
+* 101 counter interrogation, 102 read, 105 reset process, 107 test command;
+* set-point (48-50, 61-63) and bitstring (51, 64) commands;
+* step position, bitstring and integrated total monitoring types;
+* parameter commands (110-113) and file transfer (120-127);
+* cyclic / background transmission.
+
+A.9 covers the missing negative reply to unsupported requests.
+
+### B.2 Fixed quality for measured values
+
+Measured values are always sent with `qds = 0`
+(`tests/test_06_unsupported.py::test_quality_descriptors_are_always_zero`), so
+*invalid*, *not topical*, *substituted*, *blocked* and *overflow* cannot be
+simulated for them.
+
+For SPI/DPI, quality is part of the value octet, which index sends and GI take
+from the CSV file unchanged. For example, value 129 (`0x81`) sends ON with the
+invalid bit set [checked].
+
+### B.3 Select-before-operate is not enforced
+
+Direct commands and select-before-operate are both standard procedures, chosen
+per object, so accepting a direct execute is not a deviation in itself. The
+simulator cannot simulate a point that requires a select, however. A select is
+confirmed but not remembered
+(`tests/test_04_commands.py::test_sco_select_before_execute`). An execute
+without a preceding select is always accepted, and there is no select timeout.
+
+### B.4 Single connection per RTU
+
+One connection is accepted per RTU; the listening socket is closed while a
+client is connected
+(`tests/test_05_flowcontrol.py::test_single_connection_limit`). Redundancy
+groups are therefore not possible.
+
+### B.5 Port number
+
+Port 2404 is the port defined for IEC 104. The simulator lets every RTU listen
+on its own port so that several RTUs can share one host.
+
+### B.6 Command feedback: cause and order
+
+After a command the status is sent with COT 3 (spontaneous) and after ACTTERM
+[checked]. This is **not** counted as a deviation:
+
+* COT 11 (return information caused by a remote command) is defined for this
+  purpose, but real devices also use COT 3 (sources 3, 8);
+* the status may arrive before or after ACTTERM, and ACTTERM itself is described
+  as optional (sources 4, 8).
+
+The simulator cannot simulate a station that uses COT 11 or omits ACTTERM.
+
+### B.7 Summer time bit is never set
+
+Time tags use the host's local time with SU = 0, also during daylight saving
+time. Using the SU bit is an option in the interoperability list (source 4), so
+this is not a deviation as long as the control station knows that the bit is
+unused.
+
+### B.8 End of initialization is sent on every start [checked]
+
+After STARTDT con the server sends `M_EI_NA_1` (type 70 = `0x46`, COT 4 =
+initialized; `iec104rs.py` lines 386-391):
+
+```
+68 0E 00 00 00 00 | 46 01 04 00 <CA, 2 octets LE> 00 00 00 00
+```
+
+The frame itself is valid: the last four octets are the IOA (3) and the cause
+of initialization, COI (1). A repeated STARTDT act while active does not repeat
+it
+(`tests/test_01_apci.py::test_repeated_startdt_does_not_repeat_init_marker`),
+but every STARTDT after a STOPDT or a reconnect does, with COI 0 (local power
+on), although the station was not re-initialized.
+
+Whether this is a deviation is **[U]**: some servers send the frame once per
+connection, others only after a real initialization. Sending it again after
+STOPDT/STARTDT on the same connection is the most doubtful case.
+
+---
+
+## C. Conformant behaviour
+
+* U-frame codes: STARTDT act/con `0x07`/`0x0B`, STOPDT act/con `0x13`/`0x23`,
+  TESTFR act/con `0x43`/`0x83` (for STOPDT timing see A.5).
+* Encoding of the send sequence number, starting at 0
+  (`tests/test_01_apci.py::test_server_tx_sequence_numbers`).
+* Basic GI sequence: ACTCON, data with COT 20 and types without a time tag,
+  ACTTERM (`tests/test_02_gi.py`; exceptions in A.12 and A.13).
+* Broadcast common address 0xFFFF is accepted for GI and clock sync
+  (`tests/test_02_gi.py::test_gi_broadcast_ca_ffff_is_accepted`,
+  `tests/test_03_clocksync.py::test_clocksync_broadcast_ca_ffff_is_accepted`)
+  but not for commands 45-47 and 58-60. Replies use the RTU's own address.
+* CP56Time2a field layout
+  (`tests/test_03_clocksync.py::test_clocksync_cp56_layout_masks`,
+  `tests/test_07_encodings.py::test_cp56_field_masks`; summer time bit: B.7).
+* Short floating point encoding
+  (`tests/test_07_encodings.py::test_float32_encoding`) and scaled value
+  encoding.
+
+---
+
+## D. Related bug
+
+**One command disables command feedback on other RTUs [checked].** After a
+command, every RTU whose RTU number differs from the addressed one leaves its
+command thread through `break` (`iec104rs.py` lines 950-951). Those RTUs keep
+confirming later commands but never send the resulting status, until the
+program is restarted. The shipped `iec104rs.csv` configures several RTU
+numbers, so it is affected.
+
+---
+
+## E. Tests
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
 DISPLAY=:0 .venv/bin/python -m pytest        # needs an X display for the GUI
 ```
 
-Each item above cites its pinning test(s). Items marked *xfail* are expected
-to fail until the simulator gains the corresponding validation; they document
-known gaps rather than regressions.
+Tests marked *xfail* document known gaps rather than regressions.
+
+### Tests to review
+
+Judging by their names and the earlier version of this document, these tests
+assert something that conflicts with the findings above. Their code was not
+reviewed.
+
+| Test | Conflict |
+|------|----------|
+| `tests/test_01_apci.py::test_first_startdt_emits_nonstandard_init_marker` | the frame is the standard `M_EI_NA_1` (B.8) |
+| `tests/test_06_unsupported.py::test_gi_marker_frames_carry_one_extra_octet` | the "extra" octet is the qualifier of interrogation (QOI), a required part of the ASDU |
+| `tests/test_07_encodings.py::test_normalized_scaling_is_truncating` | may lock in the wrong scale factor (A.15) |
 
 ### Test-suite layout
 
@@ -259,12 +442,61 @@ known gaps rather than regressions.
 |--------|------|
 | `tests/test_01_apci.py` | APCI: framing, U-format functions, S-fallback, sequence numbers |
 | `tests/test_02_gi.py` | general interrogation (C_IC_NA_1) |
-| `tests/test_03_clocksync.py` | clock sync (C_CS_NA_1) + CP56 masks |
+| `tests/test_03_clocksync.py` | clock sync (C_CS_NA_1) and CP56 masks |
 | `tests/test_04_commands.py` | commands (C_SC/C_DC/C_RC incl. TA variants) |
 | `tests/test_05_flowcontrol.py` | k-window stall, idle disconnect, single connection, TESTFR |
-| `tests/test_06_unsupported.py` | unimplemented TypeIDs, QDS, 0x46 marker, robustness gap |
+| `tests/test_06_unsupported.py` | unimplemented TypeIDs, QDS, end-of-initialization frame, robustness gap |
 | `tests/test_07_encodings.py` | codec primitives (CP56, float32, scaling, N(S)/N(R)) |
 
 Support infrastructure: `tests/proto104.py` (APCI/ASDU codec),
 `tests/harness.py` (isolated simulator processes with generated CSVs),
 `tests/master104.py` (control-station client), `tests/conftest.py` (fixtures).
+
+---
+
+## F. Sources
+
+Extracts of the standard and its conformance specification:
+
+1. IEC 60870-5-104, Figure 17 "State transition diagram for Start/Stop procedure
+   (controlled station)", reproduced in P. Kerkers, *Assessing the Security of
+   IEC 60870-5-104 Implementations*, University of Twente, section 2.4.2:
+   <https://essay.utwente.nl/72277/1/Kerkers_MA_EEMCS.pdf>
+2. IEC TS 60870-5-604:2016, conformance test cases, public sample:
+   <https://cdn.standards.iteh.ai/samples/22911/6866bf75c89b458aad0dcc431cfefdf4/IEC-TS-60870-5-604-2016.pdf>
+
+Independent documentation and implementations:
+
+3. P. Matoušek, *Description and analysis of IEC 104 Protocol*, Brno University
+   of Technology, 2017:
+   <https://www.fit.vut.cz/research/publication-file/11570/TR-IEC104.pdf>
+4. ABB REC 523, IEC 60870-5-101 technical description, including the
+   interoperability list:
+   <https://library.e.abb.com/public/f466922a02ab837bc2256fc600361bc8/rec523_IECprotENe.pdf>
+5. ABB RER620, IEC 60870-5-101/104 communication protocol manual:
+   <https://library.e.abb.com/public/68021e6c8f654aca98c5b10d1a02134e/1MAC306892-MB%20C%20IEC%20104%20Comm%20Protocol.pdf>
+6. lib60870 user guide:
+   <https://github.com/mz-automation/lib60870/blob/master/user_guide.adoc>
+7. lib60870-C source, `cs104_slave.c` and `cs101_information_objects.c`:
+   <https://github.com/mz-automation/lib60870>
+8. EpiSensor, *IEC 104 commands: select, execute and confirm*:
+   <https://episensor.com/knowledge-base/iec-60870-command-confirmation>
+9. EpiSensor, *ASDU in IEC 101/104: type IDs, causes and addresses*:
+   <https://episensor.com/knowledge-base/iec-60870-asdu-cause-addressing>
+
+Clauses to check in a licensed copy of IEC 60870-5-104 (clause numbers from its
+published table of contents):
+
+| Clause | Subject | Items |
+|--------|---------|-------|
+| 5.1 | loss and duplication of messages | A.2, A.3 |
+| 5.2 | test procedures | A.1 |
+| 5.3 | start/stop | A.4, A.5 |
+| 7.1 | station initialization | B.8 |
+| 7.5 | general interrogation | A.12, A.13 |
+| 7.6 | clock synchronization | A.14 |
+| 7.7 | command transmission | A.10, A.16, B.6 |
+| 8 | commands with time tag | A.18 |
+
+IEC 60870-5-101 and 60870-5-5 are needed for the remaining ASDU rules (A.9-A.11,
+A.15, A.17).
