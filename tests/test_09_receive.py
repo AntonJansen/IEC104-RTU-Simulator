@@ -16,6 +16,8 @@ from tests.harness import SimulatorProcess
 RTUNO = 32
 IODATA = [[i, 'Y', 1, 1000 + i, 1, 0, '', '', '', '', f'spi {i}']
           for i in range(20)]
+# command without a status row, so it produces no feedback
+IODATA.append([100, 'N', 45, 5000, 9999, 0, '', '', '', '', 'SCO cmd'])
 
 STARTDT = p.build_apdu_u(p.U_STARTDT_ACT)
 TESTFR = p.build_apdu_u(p.U_TESTFR_ACT)

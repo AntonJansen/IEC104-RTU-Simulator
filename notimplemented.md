@@ -50,10 +50,10 @@ Sections:
 | **t3** | send TESTFR act on an idle connection | absent — the server never sends TESTFR act (`tests/test_05_flowcontrol.py::test_server_never_initiates_testfr`) |
 
 Instead of t3 supervision, the server closes the connection after
-`tdisconnect` seconds without traffic (`iec104rs.py` lines 1226-1232, init-file
+`tdisconnect` seconds without traffic (`iec104rs.py` lines 1287-1293, init-file
 column "idletime", default 60;
 `tests/test_05_flowcontrol.py::test_idle_disconnect`). Both received and sent
-frames restart this timer (lines 309 and 363).
+frames restart this timer (lines 312 and 368).
 
 The missing t1 is the clear deviation: when t1 expires, the station must close
 the connection. For t3 the sources say that both stations *may* send test
@@ -69,7 +69,7 @@ The server does answer a received TESTFR act correctly.
 **[I]** (sources 5, 7)
 
 The server stops sending after `k` unacknowledged I-frames, but every received
-frame resets the counter to 0 (`iec104rs.py` lines 306-308), including TESTFR
+frame resets the counter to 0 (`iec104rs.py` lines 309-311), including TESTFR
 and frames whose N(R) acknowledges nothing. Only N(R) in I- and S-frames should
 release the window. An invalid N(R) is not detected either. Stall and resume
 are shown by `tests/test_05_flowcontrol.py::test_k_stall_and_resume`.
@@ -83,7 +83,7 @@ but they do reset the counter like any other frame.
 **[I]** (source 7)
 
 The server only increments its own receive counter (`iec104rs.py` lines
-421-423) and never compares it with the received N(S). Duplicate, missing and
+472-474) and never compares it with the received N(S). Duplicate, missing and
 out-of-order I-frames are accepted
 (`tests/test_01_apci.py::test_duplicate_rx_sequence_numbers_not_rejected`).
 A sequence error should close the connection.
@@ -104,7 +104,7 @@ neither.
 
 **[S]** (source 1)
 
-STOPDT act is answered immediately (`iec104rs.py` lines 451-457;
+STOPDT act is answered immediately (`iec104rs.py` lines 502-508;
 `tests/test_01_apci.py::test_stopdt_act_con_and_suppresses_data_transmission`):
 
 * it does not wait until its outstanding I-frames are acknowledged (the
@@ -143,7 +143,7 @@ by the controlled station.
 
 ASDUs with an unsupported TypeID or a non-matching common address get only an
 S-frame, and the log line `Acknowledged TypeID: X without further action`
-(`iec104rs.py` lines 634-639;
+(`iec104rs.py` lines 689-694;
 `tests/test_06_unsupported.py::test_server_survives_unsupported_types_and_still_serves_gi`).
 Not supporting a type is allowed, but the request should be returned with
 P/N = 1 and one of these causes:
@@ -155,32 +155,35 @@ P/N = 1 and one of these causes:
 | 46 | unknown common address |
 | 47 | unknown information object address |
 
-The server never sends any of them.
+The server sends COT 45 and 47 only for commands it supports (A.10, A.16), and
+never sends 44 and 46.
 
-#### A.10 Cause of transmission is not validated [checked]
+#### A.10 Cause of transmission is not validated for GI and clock sync [checked]
 
 **[I]** (sources 3, 7, 8)
 
-The COT of received frames is never checked
+GI and clock sync requests are processed whatever their COT is
 (`tests/test_02_gi.py::test_gi_cot_value_is_not_validated`,
-`tests/test_03_clocksync.py::test_clocksync_cot_value_is_not_validated`,
-`tests/test_04_commands.py::test_sco_cot_and_qualifier_bits_not_validated`).
-Consequences:
+`tests/test_03_clocksync.py::test_clocksync_cot_value_is_not_validated`), so a
+GI deactivation (COT 8) starts a GI. Their test bit is ignored and missing from
+the reply.
 
-* **A deactivation (COT 8) with the execute bit set executes the command** and
-  is answered with ACTCON/ACTTERM. Supporting deactivation is optional, but it
-  must never execute: the reply should be DEACTCON (COT 9), or a negative reply
-  if it is not supported.
-* The test bit (`0x80` in the COT octet) is ignored. It marks ASDUs that are not
-  meant to control the process, but the simulator executes them, and the bit is
-  missing from the reply.
+**Fixed for commands** (types 45-47 and 58-60, `tests/test_04_commands.py`):
+
+* COT 6 (activation) executes or selects;
+* COT 8 (deactivation) is answered with DEACTCON (COT 9) and never executes.
+  There is nothing to cancel, because selections are not stored (B.3) and
+  commands finish at once;
+* any other COT is refused with COT 45 and P/N = 1;
+* with the test bit set, the normal replies are sent with the test bit, but the
+  command is not executed and no status is sent.
 
 #### A.11 Originator address leaks into other traffic [checked]
 
 **[I]** for GI responses (source 3); **[U]** for the value 0 in spontaneous data.
 
 The originator address of the last received I-frame is stored per RTU
-(`iec104rs.py` line 460) and used in everything sent afterwards. Echoing it in
+(`iec104rs.py` line 511) and used in everything sent afterwards. Echoing it in
 the reply to that request is correct. However:
 
 * spontaneous data carries the last requester's address, although that
@@ -233,19 +236,22 @@ scale factor should be 32768: 0.5 gives 16383 instead of 16384, and -1 gives
 
 ### Commands
 
-#### A.16 Invalid commands are confirmed positively [checked]
+#### A.16 Invalid commands are confirmed positively (fixed)
 
-**[I]** (sources 5, 7): unknown IOAs and mismatched command types are refused with
-COT 47, and DCO states 0 and 3 are rejected.
+**[I]** (sources 5, 7)
 
-* The IOA is not looked up before confirming: an unknown IOA gets positive
-  ACTCON/ACTTERM.
-* The command type is not compared with the type configured for that IOA.
-* The invalid states 0 and 3 are accepted for DCO, and RCO follows the same
-  unchecked path. State 0 also raises `OverflowError` and ends the RTU's
-  command thread when the status point has type 1, 3 or 30 (the end for
-  types 1 and 3 is gone since A.17 was fixed — the wire octet is no longer
-  derived from the scaled log offset; the unchecked acceptance remains).
+Commands are checked before they are confirmed, for execute and for select
+(`tests/test_04_commands.py`):
+
+* an IOA without a command row in the IOA data file, or with a command row of
+  another type, is refused with COT 47 and P/N = 1. The variants with and
+  without time tag (45/58, 46/59, 47/60) may be used for the same object;
+* states 0 and 3 of double and regulating step commands are refused with a
+  negative ACTCON (COT 7, P/N = 1);
+* the reserved bit in the state of a single command is ignored.
+
+A refused command can still satisfy a filter condition of an index send, because
+filters look at every received telegram.
 
 #### A.17 Command feedback has wrong values for types 1 and 3 [checked] — FIXED
 
@@ -359,7 +365,7 @@ unused.
 ### B.8 End of initialization is sent on every start [checked]
 
 After STARTDT con the server sends `M_EI_NA_1` (type 70 = `0x46`, COT 4 =
-initialized; `iec104rs.py` lines 431-436):
+initialized; `iec104rs.py` lines 482-487):
 
 ```
 68 0E 00 00 00 00 | 46 01 04 00 <CA, 2 octets LE> 00 00 00 00

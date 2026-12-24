@@ -277,6 +277,8 @@ General notes:
 	
 	o Signal value: For command, the value should contain the status (SPI, DPI, or AMI) IOA address to be submitted as a response to the connected SCADA system when receiving the command. This way, full command simulation could be achieved.
 	
+		 A command is only accepted if its IOA address has a row with a matching command type in this file (45/58, 46/59 or 47/60). Commands for other addresses, double/regulation commands with state 0 or 3 and commands with an invalid cause of transmission are refused with a negative reply. Deactivations and commands with the test bit are confirmed but not executed.
+	
 	o Wait (sec): delay time in seconds decimal point value to be added after sending each IOA signal.
 	
 	o Filter conditions: Program will wait to receive the defined filter conditions before sending the IOA signal. If any filter is empty, then it will not be used. For example, if “rtu” entry is empty then IOA signal will be submitted regardless of the RTU number. Filter conditions will not be used during sending “GI” signals or command reply.

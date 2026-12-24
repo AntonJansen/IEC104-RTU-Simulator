@@ -120,7 +120,7 @@ def test_seq_counter_wrap():
 def test_apdu_reader_complete_and_split_frames():
     reader = p.ApduReader()
     f1 = p.build_apdu_u(p.U_STARTDT_ACT)
-    f2 = p.build_apdu_i(p.build_asdu(p.C_IC_NA_1, 13, ca=32))
+    f2 = p.build_apdu_i(p.build_asdu(p.C_IC_NA_1, p.COT_ACTIVATION, ca=32))
     stream = f1 + f2
     assert len(reader.feed(stream[:3])) == 0          # partial
     frames = reader.feed(stream[3:])

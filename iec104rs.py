@@ -142,6 +142,8 @@ types = [1,3,9,11,13,30,31,34,35,36]
 bufsize=100		# maximum number of received packets waiting to be processed.
 minapdulen=4		# control field only.
 maxapdulen=253
+# command types which can be used for the same object: without and with time tag.
+cmdtypes={45:(45,58),58:(45,58),46:(46,59),59:(46,59),47:(47,60),60:(47,60)}
 # minimum ASDU length in octets that readpacket() needs to decode each type.
 # all other types only need the ASDU header (type, VSQ, COT, org. address, CA).
 asduheaderlen=6
@@ -256,6 +258,7 @@ def closeconn(self,setdisconnet=1):
 			self.rxbuffer=b''
 			self.rxqueue.clear()
 			incseqno(self,'I')
+			self.sendgi=0
 			if setdisconnet:
 				self.dataactive=0
 				self.disconnected=1
@@ -312,8 +315,10 @@ def readdata(self):
 			self.rxqueue.append([apdu.hex(), str(datetime.now())])
 	return 1
 
-def senddata(self,data,addtime=0):
-	connid=self.connid
+# connid: connection the data belongs to, default is the current one.
+def senddata(self,data,addtime=0,connid=None):
+	if connid is None:
+		connid=self.connid
 	while not len(self.ready_to_write) and connid == self.connid:
 		pass
 	self.c_senddata.acquire()
@@ -409,6 +414,52 @@ def isfloat(i):
 	return ('nan' not in i.lower())
 	#return i.replace('+','',1).replace('-','',1).replace('.','',1).isdigit()
 	
+# check if the IO database has a command of this type (with or without time tag) and address.
+def commandexists(self,typeid,ioa):
+	try:
+		with open(self.iodata, errors='replace') as csv_file:
+			for row in reader(csv_file, delimiter=','):
+				if len(row) > 3 and row[0].isdigit() and row[2].isdigit() and row[3].isdigit() and int(row[2]) in cmdtypes[typeid] and int(row[3]) == ioa:
+					return True
+	except OSError:
+		pass
+	return False
+
+# reply to commands which must not be executed: refused commands, deactivations and test commands.
+# returns True if the command is replied here, False if it should be executed (or selected).
+def commandnotexecuted(self,packet,dt):
+	typeid=int(packet[8:8+2],16)
+	cot=int(packet[12:12+2],16) & 0x3f
+	testbit=int(packet[12:12+2],16) & 0x80
+	ioacmd=bytes.fromhex(packet[20:20+6])
+	ioa=int.from_bytes(ioacmd,'little')
+	value=int(packet[26:26+2],16)
+	negative=0x40			# P/N bit
+	if cot != 6 and cot != 8:
+		replies=[45 | negative]
+		reason='refused, unknown cause of transmission ' + str(cot)
+	elif not commandexists(self,typeid,ioa):
+		replies=[47 | negative]
+		reason='refused, no such command in IOA data file'
+	elif cot == 8:
+		# selections are not stored and commands finish at once, so there is nothing to cancel.
+		replies=[9]
+		reason='deactivated'
+	elif typeid not in cmdtypes[45] and (value & 0x03) in (0,3):
+		replies=[7 | negative]
+		reason='refused, state ' + str(value & 0x03) + ' is not permitted'
+	elif testbit:
+		replies=[7] if value & 0x80 else [7,10]
+		reason='is a test, not executed'
+	else:
+		return False
+	withtime=typeid >= 58
+	for reply in replies:
+		sendpacket=b'\x68' + (b'\x15' if withtime else b'\x0e') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + b'\x01' + (reply | testbit).to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + ioacmd + value.to_bytes(1,'little')
+		senddata(self,sendpacket,addtime=withtime)
+	self.logfhw.write(dt + ' : Command type ' + str(typeid) + ', IOA=' + str(ioa) + ' ' + reason + '.\n')
+	return True
+
 def readpacket(self):
 	global ioacmdv,cmdtype,cmdvalue,cmdtime,cmdrtuno,pulsemess,regmess,valuemess
 	packet=''
@@ -474,7 +525,9 @@ def readpacket(self):
 				f=open(self.logfilenamegi,"a")
 				f.write(dt + ' : GI received.' + '\n')
 				f.close()
-				self.sendgi += 1
+				with self.c_rxqueue:
+					if not self.disconnected:
+						self.sendgi += 1
 			elif packet[8:8+2] == '67' and (packet[16:16+4] == self.rtunohex or packet[16:16+4] == 'ffff'):	# Time sync act packet
 				# check if required to check filter on type id time sync
 				if self.checkfilter and self.filtertypid == '103':
@@ -484,9 +537,11 @@ def readpacket(self):
 				ts=((int(packet[32:32+2],16) & 0x80)>>7)*3
 				ms=packet[28:28+2] + packet[26:26+2]
 				self.logfhw.write(dt + ' : Time sync. received with date (dd-mm-yy): ' + "{:02d}".format(int(packet[34:34+2],16)&0x1f) + '-' + "{:02d}".format(int(packet[36:36+2],16)&0x0f) + '-' + "{:02d}".format(int(packet[38:38+2],16)&0x7f) + ',\n\t\t\t     time (HH:MM:SS.ms): ' + "{:02d}".format(int(packet[32:32+2],16)&0x1f) + ':' + "{:02d}".format(int(packet[30:30+2],16)&0x3f) + ':' + "{:09.6f}".format(float(int(ms,16))/1000) + ', Time saving ' + valuemess[ts:ts+3] + '\n')
+			elif int(packet[8:8+2],16) in cmdtypes and packet[16:16+4] == self.rtunohex and commandnotexecuted(self,packet,dt):
+				pass		# already replied. commands below are valid and should be executed or selected.
 			elif packet[8:8+2] == '2d' and packet[16:16+4] == self.rtunohex:	# sco command without time tag.
 				pulse=((int(packet[26:26+2],16) & 0x7c)>>2)*8
-				valuem=(int(packet[26:26+2],16) & 0x03)*3
+				valuem=(int(packet[26:26+2],16) & 0x01)*3
 				# if select? then acknowledge only otherwise ack and term then prepare for sending back the status
 				if (int(packet[26:26+2],16) & 0x80) != 0:	# check select bit 1000 0000
 					# send cmd ack
@@ -501,7 +556,7 @@ def readpacket(self):
 					sendpacket=b'\x68\x0e\x00\x00\x00\x00' + int(packet[8:8+2],16).to_bytes(1,'little') + b'\x01\x0a' + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + ioacmd + int(packet[26:26+2],16).to_bytes(1,'little')
 					senddata(self,sendpacket)
 					ioacmdv=str(int.from_bytes(ioacmd,'little'))
-					cmdvalue=(int(packet[26:26+2],16) & 0x03)
+					cmdvalue=(int(packet[26:26+2],16) & 0x01)
 					cmdtype=1	# sco - cmdtype=${packet:8:2}
 					logmess=dt + ' : SCO without time tag received, IOA=' + ioacmdv + ', Execute set, Pulse=' + pulsemess[pulse:pulse+8] + ', Val=' + valuemess[valuem:valuem+3]
 					cmdrtuno=self.rtuno
@@ -555,7 +610,7 @@ def readpacket(self):
 				self.logfhw.write(logmess + '\n')
 			elif packet[8:8+2] == '3a' and packet[16:16+4] == self.rtunohex:	# sco command with time tag.
 				pulse=((int(packet[26:26+2],16) & 0x7c)>>2)*8
-				valuem=(int(packet[26:26+2],16) & 0x03)*3
+				valuem=(int(packet[26:26+2],16) & 0x01)*3
 				ts=((int(packet[34:34+2],16) & 0x80)>>7)*3
 				ms=packet[30:30+2] + packet[28:28+2]
 				logtime='with date (dd-mm-yy): ' + "{:02d}".format(int(packet[36:36+2],16)&0x1f) + '-' + "{:02d}".format(int(packet[38:38+2],16)&0x0f) + '-' + "{:02d}".format(int(packet[40:40+2],16)&0x7f) + ' & time (HH:MM:SS.ms): ' + "{:02d}".format(int(packet[34:34+2],16)&0x1f) + ':' + "{:02d}".format(int(packet[32:32+2],16)&0x3f) + ':' + "{:09.6f}".format(float(int(ms,16))/1000) + ', Time saving ' + valuemess[ts:ts+3]
@@ -573,7 +628,7 @@ def readpacket(self):
 					sendpacket=b'\x68\x15\x00\x00\x00\x00' + int(packet[8:8+2],16).to_bytes(1,'little') + b'\x01\x0a' + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + ioacmd + int(packet[26:26+2],16).to_bytes(1,'little')
 					senddata(self,sendpacket,addtime=1)
 					ioacmdv=str(int.from_bytes(ioacmd,'little'))
-					cmdvalue=(int(packet[26:26+2],16) & 0x03)
+					cmdvalue=(int(packet[26:26+2],16) & 0x01)
 					cmdtype=1	# sco - cmdtype=${packet:8:2}
 					logmess=dt + ' : SCO with time tag received, IOA=' + ioacmdv + ', Execute set, Pulse=' + pulsemess[pulse:pulse+8] + ', Val=' + valuemess[valuem:valuem+3]
 					cmdrtuno=self.rtuno
@@ -720,7 +775,7 @@ def sendtelegramind (self,row):
 		self.logfhw.write(dt + ' : FLT AMI, IOA=' + row[3][0:12] + ', Val=' + row[4][0:12] + ' ' + row[10][0:53])
 		self.logfhw.write('\n\t\t\t     with date&time tag: ' + dt + ', Time saving OFF\n')
 	
-def sendtelegramgi (self,row,f):
+def sendtelegramgi (self,row,f,connid):
 	global valuemess
 	telegram=''
 	if not self.dataactive:
@@ -736,13 +791,13 @@ def sendtelegramgi (self,row,f):
 			v=int(row[4]) * 3
 			typeid=1
 			packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + int(row[4]).to_bytes(1,'little')
-			dt = senddata(self,packet)
+			dt = senddata(self,packet,connid=connid)
 			f.write(dt + ' : SPI, IOA=' + row[3][0:12] + ', Val=' + valuemess[v:v+3] + ' ' + row[10][0:53] + '\n')
 		else:
 			v=(int(row[4]) - 1) * 3
 			typeid=3
 			packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + int(row[4]).to_bytes(1,'little')
-			dt = senddata(self,packet)
+			dt = senddata(self,packet,connid=connid)
 			f.write(dt + ' : DPI, IOA=' + row[3][0:12] + ', Val=' + valuemess[v:v+3] + ' ' + row[10][0:53] + '\n')
 	elif  row[2] == '9' or row[2] == '34':				# meas. normalized without time tag
 		len=16
@@ -750,7 +805,7 @@ def sendtelegramgi (self,row,f):
 		typeid=9
 		v=int(float(row[4])*32767)
 		packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + v.to_bytes(2,'little', signed=True) + qds.to_bytes(1,'little')
-		dt = senddata(self,packet)
+		dt = senddata(self,packet,connid=connid)
 		f.write(dt + ' : NORM AMI, IOA=' + row[3][0:12] + ', Val=' + row[4][0:12] + ' ' + row[10][0:53] + '\n')
 	elif  row[2] == '11' or row[2] == '35':				# meas. scaled without time tag
 		len=16
@@ -758,7 +813,7 @@ def sendtelegramgi (self,row,f):
 		typeid=11
 		v=int(row[4])
 		packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + v.to_bytes(2,'little', signed=True) + qds.to_bytes(1,'little')
-		dt = senddata(self,packet)
+		dt = senddata(self,packet,connid=connid)
 		f.write(dt + ' : SCAL AMI, IOA=' + row[3][0:12] + ', Val=' + row[4][0:12] + ' ' + row[10][0:53] + '\n')
 	elif  row[2] == '13' or row[2] == '36':				# meas. float without time tag
 		len=18
@@ -766,7 +821,7 @@ def sendtelegramgi (self,row,f):
 		typeid=13
 		v = int(unpack("I", pack("f", float (row[4])))[0])
 		packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + v.to_bytes(4,'little') + qds.to_bytes(1,'little')
-		dt = senddata(self,packet)
+		dt = senddata(self,packet,connid=connid)
 		f.write(dt + ' : FLT AMI, IOA=' + row[3][0:12] + ', Val=' + row[4][0:12] + ' ' + row[10][0:53] + '\n')
 
 def sendtelegramcmd (self,row):
@@ -944,7 +999,11 @@ def githread (self):
 		sleep(0.005)  # fork fix: yield GIL (busy-spin starvation on Linux)
 		if not self.dataactive:
 			self.sendgi=0
-		if self.sendgi:
+		# a GI belongs to the connection which requested it.
+		with self.c_rxqueue:
+			sendgi=self.sendgi
+			connid=self.connid
+		if sendgi:
 			self.givalue='RUN'
 			self.updategigui=1
 			f=open(self.logfilenamegi,"a")
@@ -954,19 +1013,19 @@ def githread (self):
 				for row in csv_reader:
 					if not row:
 						pass
-					elif row[0][0:1] == '!' or not self.dataactive:
+					elif row[0][0:1] == '!' or not self.dataactive or connid != self.connid:
 						break
 					elif not row[0].isdigit() or not row[2].isdigit() or not row[3].isdigit() or not row[4]:
 						continue
 					elif row[1] == 'Y':
 						for l in range(11,len(row)):
 							row[10] += ' ' + row[l]
-						sendtelegramgi(self,row,f)
+						sendtelegramgi(self,row,f,connid)
 			# send end of GI if not interrupted
-			if self.dataactive:
+			if self.dataactive and connid == self.connid:
 				xlen=14
 				packet = b'\x68' + xlen.to_bytes(1,'little') + b'\x00\x00\x00\x00' + b'\x64\x01\x0a' + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + b'\x00\x00\x00\x14'
-				dt = senddata(self,packet)
+				dt = senddata(self,packet,connid=connid)
 				self.logfhw.write(dt + ' : GI finished.\n')
 				f.write(dt + ' : GI finished.\n')
 			else:
@@ -977,7 +1036,9 @@ def githread (self):
 			self.updategigui=1
 			#while self.updategigui:
 			#	pass
-			self.sendgi -= 1
+			with self.c_rxqueue:
+				if connid == self.connid and self.sendgi:
+					self.sendgi -= 1
 			self.logfilechanged=1
 
 def cmdthread (self):
@@ -1004,9 +1065,9 @@ def cmdthread (self):
 						self.cmdvalue=0
 						self.cmdtype=0
 						break
-					if not row[0].isdigit() or not row[2].isdigit() or not row[3].isdigit() or not row[4]:
+					if len(row) < 5 or not row[0].isdigit() or not row[2].isdigit() or not row[3].isdigit() or not row[4]:
 						continue
-					if row[3] == cmdioa:
+					if row[3] == cmdioa and int(row[2]) in cmdtypes:
 						objaddress=row[4]
 						break
 				for row in csv_reader:
@@ -1014,7 +1075,7 @@ def cmdthread (self):
 						self.cmdvalue=0
 						self.cmdtype=0
 						break
-					if not row[0].isdigit() or not row[2].isdigit() or not row[3].isdigit() or not row[4]:
+					if len(row) < 11 or not row[0].isdigit() or not row[2].isdigit() or not row[3].isdigit() or not row[4]:
 						continue
 					if row[3] == objaddress:
 						for l in range(11,len(row)):

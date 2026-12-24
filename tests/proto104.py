@@ -89,7 +89,13 @@ COT_INIT = 4          # used by the simulator for its "end of initialization"
                        # marker frame (Type ID 0x46, non-standard)
 COT_ACTCON = 7        # activation confirmation (observed role)
 COT_ACTTERM = 10      # activation termination (observed role)
-COT_ACTIVATION = 13   # activation (master -> slave commands / GI activation)
+COT_ACTIVATION = 6    # activation (master -> slave commands / GI activation)
+COT_DEACT = 8         # deactivation
+COT_DEACTCON = 9      # deactivation confirmation
+COT_UNKNOWN_COT = 45  # unknown cause of transmission
+COT_UNKNOWN_IOA = 47  # unknown information object address
+COT_NEGATIVE = 0x40   # P/N bit: negative confirmation
+COT_TEST = 0x80       # test bit
 COT_GI = 20           # general interrogation response data (observed role)
 
 
