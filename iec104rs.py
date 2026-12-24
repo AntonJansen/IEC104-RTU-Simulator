@@ -748,13 +748,13 @@ def sendtelegramcmd (self,row):
 		if row[2] == '1':
 			v *= 3
 			typeid=1
-			packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + v.to_bytes(1,'little')
+			packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + (self.cmdvalue & 1).to_bytes(1,'little')
 			dt = senddata(self,packet)
 			self.logfhw.write(dt + ' : SPI, IOA=' + row[3][0:12] + ', Val=' + valuemess[v:v+3] + ' ' + row[10][0:53] + '\n')
 		else:
 			v = (v - 1) * 3
 			typeid=3
-			packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + v.to_bytes(1,'little')
+			packet = b'\x68' + len.to_bytes(1,'little') + b'\x00\x00\x00\x00' + typeid.to_bytes(1,'little') + objno.to_bytes(1,'little') + cot.to_bytes(1,'little') + int(self.org,16).to_bytes(1,'little') + int(self.rtuno).to_bytes(2,'little') + int(row[3]).to_bytes(3,'little') + self.cmdvalue.to_bytes(1,'little')
 			dt = senddata(self,packet)
 			self.logfhw.write(dt + ' : DPI, IOA=' + row[3][0:12] + ', Val=' + valuemess[v:v+3] + ' ' + row[10][0:53] + '\n')
 	if row[2] == '30' or row[2] == '31':	# spi or dpi with time tag
@@ -948,7 +948,7 @@ def cmdthread (self):
 		if self.cmdtime != cmdtime:
 			self.cmdtime=cmdtime
 			if self.rtuno != cmdrtuno:
-				break
+				continue
 			cmdioa=ioacmdv
 			self.cmdvalue=cmdvalue
 			self.cmdtype=cmdtype

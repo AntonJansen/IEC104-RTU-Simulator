@@ -12,6 +12,7 @@ the status row to appear *after* the command row in the file.
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime
 
 import pytest
@@ -96,10 +97,8 @@ def test_sco_execute_response_sequence(master):
     assert fb.ioa == 3001                        # paired status IOA
     assert fb.ca == RTUNO
     assert fb.orig == ORIG
-    # Observed feedback value mapping for SPI rows: cmdvalue * 3 ->
-    # 0b11 for "ON" (the GI path sends the raw 0/1 value instead -
-    # documented in notimplemented.md)
-    assert fb.payload[0] == 0x03
+    # SPI feedback qualifier: bit 0 = SCS value, reserved bits stay clear
+    assert fb.payload[0] == 0x01
 
 
 def test_sco_select_before_execute(master):
@@ -141,8 +140,38 @@ def test_dco_execute_feedback(master):
     fb = sponts[0]
     assert fb.type_id == p.M_DP_NA_1
     assert fb.ioa == 3002
-    # Observed feedback value mapping for DPI rows: (cmdvalue - 1) * 3
-    assert fb.payload[0] == 0x03
+    # DPI feedback qualifier: raw 2-bit DIQ value (01=OFF, 10=ON)
+    assert fb.payload[0] == 0x02
+
+
+def test_sco_feedback_qualifier_off_on_mapping(master):
+    """SPI feedback carries the commanded value in bit 0 only: OFF -> 0x00,
+    ON -> 0x01 (reserved bits stay clear)."""
+    master.send_i(command(p.C_SC_NA_1, 2001, qos=0x00))
+    frames = master.collect(timeout=5.0)
+    spont = by_cot(frames, p.COT_SPONT)
+    assert len(spont) == 1
+    assert spont[0].payload[0] == 0x00              # OFF
+    master.send_i(command(p.C_SC_NA_1, 2001, qos=0x01))
+    frames = master.collect(timeout=5.0)
+    spont = by_cot(frames, p.COT_SPONT)
+    assert len(spont) == 1
+    assert spont[0].payload[0] == 0x01              # ON
+
+
+def test_dco_feedback_qualifier_off_on_mapping(master):
+    """DPI feedback carries the raw 2-bit DIQ value of the command:
+    OFF -> 0x01, ON -> 0x02 (not intermediate/indeterminate)."""
+    master.send_i(command(p.C_DC_NA_1, 2002, qos=0x01))
+    frames = master.collect(timeout=5.0)
+    spont = by_cot(frames, p.COT_SPONT)
+    assert len(spont) == 1
+    assert spont[0].payload[0] == 0x01              # OFF (DIQ 01)
+    master.send_i(command(p.C_DC_NA_1, 2002, qos=0x02))
+    frames = master.collect(timeout=5.0)
+    spont = by_cot(frames, p.COT_SPONT)
+    assert len(spont) == 1
+    assert spont[0].payload[0] == 0x02              # ON (DIQ 10)
 
 
 def test_rco_execute_feedback_replays_static_configured_value(master):
@@ -195,6 +224,7 @@ def test_commands_do_not_disturb_each_other(master):
     for ioa, tid in ((2001, p.C_SC_NA_1), (2002, p.C_DC_NA_1),
                      (2003, p.C_RC_NA_1)):
         master.send_i(command(tid, ioa, qos=0x01))
+        time.sleep(0.05)   # let the server's 5 ms command mailbox settle
     frames = master.collect(timeout=8.0)
     assert len(by_cot(frames, p.COT_ACTCON)) == 3
     assert len(by_cot(frames, p.COT_ACTTERM)) == 3

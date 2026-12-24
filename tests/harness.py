@@ -81,7 +81,12 @@ def wait_for_port(port: int, timeout: float = 60.0,
 
 
 class SimulatorProcess:
-    """Runs one instance of iec104rs.py simulating a single RTU.
+    """Runs one instance of iec104rs.py simulating one or more RTUs.
+
+    ``extra_rtus`` adds further RTU rows to the generated init file (each
+    with its own dynamically allocated port; all rows share the single
+    generated IO database). Ports are exposed via :attr:`port` (main RTU)
+    and :attr:`extra_ports` (aligned with ``extra_rtus``).
 
     Note: wait_for_port() makes one probe TCP connection; the simulator
     accepts a single connection per RTU and closes its listener while a
@@ -94,8 +99,11 @@ class SimulatorProcess:
                  k: int = 12, idletime: int = 3600,
                  hosts: str = '127.0.0.0/24', sysname: str = 'TESTRTU',
                  iodata_rows: Sequence[Sequence] = (),
-                 startup_timeout: float = 60.0) -> None:
+                 startup_timeout: float = 60.0,
+                 extra_rtus: Sequence[int] = ()) -> None:
         self.rtuno = rtuno
+        self.extra_rtus = list(extra_rtus)
+        self.extra_ports: List[int] = []
         self.port = port
         self.k = k
         self.idletime = idletime
@@ -125,12 +133,26 @@ class SimulatorProcess:
             for row in self.iodata_rows:
                 fh.write(','.join(str(c) for c in row) + '\n')
 
-        # init file: single RTU row
+        # init file: one row per RTU (main + extra_rtus); every RTU gets a
+        # unique port and all rows share the single generated IO database
+        used_ports = set()
         if self.port is None:
             self.port = find_free_port()
+        used_ports.add(self.port)
+        self.extra_ports = []
+        for rtuno in self.extra_rtus:
+            extra_port = find_free_port()
+            while extra_port in used_ports:
+                extra_port = find_free_port()
+            used_ports.add(extra_port)
+            self.extra_ports.append(extra_port)
         with open(self._tmp / 'init_test.csv', 'w') as fh:
             fh.write(f'1,{self.sysname},{self.rtuno},{self.port},'
                      f'{self.hosts},{self.k},{self.idletime},iodata_test.csv\n')
+            for i, (rtuno, extra_port) in enumerate(
+                    zip(self.extra_rtus, self.extra_ports), start=2):
+                fh.write(f'{i},{self.sysname}-{rtuno},{rtuno},{extra_port},'
+                         f'{self.hosts},{self.k},{self.idletime},iodata_test.csv\n')
 
         self._stderr = open(self._tmp / 'stderr.txt', 'w')
         self._proc = subprocess.Popen(
@@ -139,6 +161,8 @@ class SimulatorProcess:
         _LIVE.append(self)
         try:
             wait_for_port(self.port, self.startup_timeout, self._proc)
+            for extra_port in self.extra_ports:
+                wait_for_port(extra_port, self.startup_timeout, self._proc)
         except Exception:
             self.stop()
             raise

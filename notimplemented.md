@@ -261,15 +261,25 @@ COT 47, and DCO states 0 and 3 are rejected.
 * The command type is not compared with the type configured for that IOA.
 * The invalid states 0 and 3 are accepted for DCO, and RCO follows the same
   unchecked path. State 0 also raises `OverflowError` and ends the RTU's
-  command thread when the status point has type 1, 3 or 30.
+  command thread when the status point has type 1, 3 or 30 (the end for
+  types 1 and 3 is gone since A.17 was fixed — the wire octet is no longer
+  derived from the scaled log offset; the unchecked acceptance remains).
 
-#### A.17 Command feedback has wrong values for types 1 and 3 [checked]
+#### A.17 Command feedback has wrong values for types 1 and 3 [checked] — FIXED
 
 **[I]** (source 9: double-point 1 = off, 2 = on, 0 = intermediate,
 3 = indeterminate)
 
-For status points without a time tag, the wrong octet is sent after a command
-(`iec104rs.py` lines 747-757):
+**Fixed.** For status points without a time tag the wire qualifier was the
+log-text offset (`v` was scaled by 3 for type 1 and `(v-1)*3` for type 3)
+instead of the value itself (`iec104rs.py` lines 747-757). The feedback now
+carries the commanded value, matching the time-tagged variants: SPI bit 0
+(`0x00` off / `0x01` on), DPI raw 2-bit DIQ (`01` off / `10` on). Covered by
+`tests/test_04_commands.py::test_sco_feedback_qualifier_off_on_mapping`,
+`tests/test_04_commands.py::test_dco_feedback_qualifier_off_on_mapping` and
+`tests/test_08_multirtu.py::test_command_feedback_survives_across_rtus`.
+
+Old behaviour, kept for reference:
 
 | Status type | OFF sent as | ON sent as | Result |
 |-------------|-------------|------------|--------|
@@ -406,12 +416,15 @@ STOPDT/STARTDT on the same connection is the most doubtful case.
 
 ## D. Related bug
 
-**One command disables command feedback on other RTUs [checked].** After a
-command, every RTU whose RTU number differs from the addressed one leaves its
-command thread through `break` (`iec104rs.py` lines 950-951). Those RTUs keep
-confirming later commands but never send the resulting status, until the
-program is restarted. The shipped `iec104rs.csv` configures several RTU
-numbers, so it is affected.
+**One command disables command feedback on other RTUs [checked] — FIXED.**
+After a command, every RTU whose RTU number differs from the addressed one
+left its command thread through `break` (`iec104rs.py` lines 950-951), so it
+kept confirming later commands but never sent the resulting status, until the
+program was restarted. The shipped `iec104rs.csv` configures several RTU
+numbers, so it was affected. **Fixed:** a mismatching RTU now skips the event
+(`continue`) and keeps polling. The mailbox is still a single global slot:
+two commands to *different* RTUs within one ~5 ms poll window can overwrite
+each other and lose one feedback. Covered by `tests/test_08_multirtu.py`.
 
 ---
 
@@ -447,6 +460,7 @@ reviewed.
 | `tests/test_05_flowcontrol.py` | k-window stall, idle disconnect, single connection, TESTFR |
 | `tests/test_06_unsupported.py` | unimplemented TypeIDs, QDS, end-of-initialization frame, robustness gap |
 | `tests/test_07_encodings.py` | codec primitives (CP56, float32, scaling, N(S)/N(R)) |
+| `tests/test_08_multirtu.py` | cross-RTU command feedback (global command mailbox) |
 
 Support infrastructure: `tests/proto104.py` (APCI/ASDU codec),
 `tests/harness.py` (isolated simulator processes with generated CSVs),
