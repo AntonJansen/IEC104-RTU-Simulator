@@ -1,0 +1,10 @@
+# Development / test dependencies for the IEC-104 RTU simulator test suite.
+# The simulator itself remains dependency-free (Python standard library only);
+# these are the only extra packages needed to run the test suite.
+#
+# Install with:
+#     .venv/bin/pip install -r requirements-dev.txt
+#
+pytest>=8.0
+pytest-timeout>=2.3
+pytest-rerunfailures>=16.0
