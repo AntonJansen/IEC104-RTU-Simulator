@@ -435,6 +435,12 @@ each other and lose one feedback. Covered by `tests/test_08_multirtu.py`.
 DISPLAY=:0 .venv/bin/python -m pytest        # needs an X display for the GUI
 ```
 
+Tests run in parallel by default (pytest-xdist, `-n auto` in `pytest.ini`):
+roughly 25-50 s on a 16-core host instead of ~3:40 serial. Override with
+`-n0` (serial) or `-n 4` (fixed worker count). Every test spawns its own
+simulator process, so a high worker count briefly puts many tkinter windows
+on the X display.
+
 Tests marked *xfail* document known gaps rather than regressions.
 
 ### Tests to review
