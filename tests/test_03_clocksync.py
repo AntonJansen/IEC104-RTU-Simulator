@@ -33,7 +33,8 @@ def master(sim, masters):
 
 def clock_sync_command(ca: int = RTUNO, cot: int = p.COT_ACTIVATION,
                        orig: int = ORIG,
-                       time_bytes: bytes = b'') -> bytes:
+                       time_bytes: bytes = p.encode_cp56(
+                           datetime(2024, 5, 6, 7, 8, 9))) -> bytes:
     return p.build_asdu(p.C_CS_NA_1, cot, orig=orig, ca=ca, ioa=0,
                         payload=time_bytes)
 

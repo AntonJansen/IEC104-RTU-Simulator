@@ -50,10 +50,10 @@ Sections:
 | **t3** | send TESTFR act on an idle connection | absent — the server never sends TESTFR act (`tests/test_05_flowcontrol.py::test_server_never_initiates_testfr`) |
 
 Instead of t3 supervision, the server closes the connection after
-`tdisconnect` seconds without traffic (`iec104rs.py` lines 1181-1187, init-file
+`tdisconnect` seconds without traffic (`iec104rs.py` lines 1226-1232, init-file
 column "idletime", default 60;
 `tests/test_05_flowcontrol.py::test_idle_disconnect`). Both received and sent
-frames restart this timer (lines 272 and 320).
+frames restart this timer (lines 309 and 363).
 
 The missing t1 is the clear deviation: when t1 expires, the station must close
 the connection. For t3 the sources say that both stations *may* send test
@@ -69,7 +69,7 @@ The server does answer a received TESTFR act correctly.
 **[I]** (sources 5, 7)
 
 The server stops sending after `k` unacknowledged I-frames, but every received
-frame resets the counter to 0 (`iec104rs.py` lines 269-271), including TESTFR
+frame resets the counter to 0 (`iec104rs.py` lines 306-308), including TESTFR
 and frames whose N(R) acknowledges nothing. Only N(R) in I- and S-frames should
 release the window. An invalid N(R) is not detected either. Stall and resume
 are shown by `tests/test_05_flowcontrol.py::test_k_stall_and_resume`.
@@ -83,7 +83,7 @@ but they do reset the counter like any other frame.
 **[I]** (source 7)
 
 The server only increments its own receive counter (`iec104rs.py` lines
-413-415) and never compares it with the received N(S). Duplicate, missing and
+421-423) and never compares it with the received N(S). Duplicate, missing and
 out-of-order I-frames are accepted
 (`tests/test_01_apci.py::test_duplicate_rx_sequence_numbers_not_rejected`).
 A sequence error should close the connection.
@@ -104,7 +104,7 @@ neither.
 
 **[S]** (source 1)
 
-STOPDT act is answered immediately (`iec104rs.py` lines 406-412;
+STOPDT act is answered immediately (`iec104rs.py` lines 451-457;
 `tests/test_01_apci.py::test_stopdt_act_con_and_suppresses_data_transmission`):
 
 * it does not wait until its outstanding I-frames are acknowledged (the
@@ -112,45 +112,27 @@ STOPDT act is answered immediately (`iec104rs.py` lines 406-412;
 * `dataactive` is cleared only after the con is sent, so the GI, index and
   command threads can still send an I-frame after STOPDT con.
 
-#### A.6 TCP segmentation breaks framing [checked]
+#### A.6 TCP segmentation (fixed)
 
-**[I]** — follows from TCP being a byte stream rather than from a specific IEC 104
-rule.
+Received octets are collected until an APDU is complete, so APDUs may arrive
+split or merged (`tests/test_09_receive.py`).
 
-`readdata()` (`iec104rs.py` lines 253-279) assumes that each `recv()` returns
-exactly the requested octets. TCP does not guarantee that:
+#### A.7 Malformed frames (fixed)
 
-* a split APDU body is parsed truncated, and its remainder is read as the next
-  header;
-* a header that arrives without its body closes the connection;
-* a lone `0x68`, or a stream misaligned by one octet, raises an uncaught
-  exception (`IndexError` / `TypeError`) that ends the RTU's connection thread.
+A wrong start octet, an APDU length outside 4-253 or an ASDU that is too short
+to decode closes the connection. The reason is logged and the RTU accepts a new
+connection (`tests/test_09_receive.py`). Closing is the simulator's choice; the
+prescribed reaction was not found in the sources. One leniency remains: a GI
+request without its QOI octet is accepted.
 
-#### A.7 Malformed frames end the receive thread [checked]
+The connection is also closed when more than 100 received frames are waiting to
+be processed.
 
-**[S]** for the maximum length of 253 (source 2). Ending the thread is a
-robustness defect; the prescribed reaction to a malformed frame was not found.
+#### A.8 Old frames affecting a new connection (fixed)
 
-APDU length (4-253) and ASDU length are not validated. The following raise
-`ValueError` in `readpacket()` and end the RTU's `readpacketthread`:
-
-* an APDU with length 0;
-* an I-frame without an ASDU;
-* a time-tagged command (58/59/60) without its CP56Time2a field
-  (`tests/test_06_unsupported.py::test_ta_command_without_time_tag_payload_kills_rx_thread`,
-  marked xfail).
-
-The thread is not recreated on reconnect or by the GUI "Restart" button. The
-RTU still accepts connections but no longer answers, until the whole program
-is restarted.
-
-#### A.8 Old frames can affect a new connection
-
-**[S]** (source 2: N(S) and N(R) start at 0 on every new connection)
-
-The receive buffer is not cleared on disconnect. I-frames still queued from the
-previous connection are processed afterwards and can increment the receive
-counter after its reset, so N(R) on the new connection may not start at 0.
+On disconnect the received frames that are still queued are discarded, replies
+that were not sent yet are dropped, and both sequence numbers restart at 0
+(`tests/test_09_receive.py`).
 
 ### ASDU handling
 
@@ -161,7 +143,7 @@ by the controlled station.
 
 ASDUs with an unsupported TypeID or a non-matching common address get only an
 S-frame, and the log line `Acknowledged TypeID: X without further action`
-(`iec104rs.py` lines 590-595;
+(`iec104rs.py` lines 634-639;
 `tests/test_06_unsupported.py::test_server_survives_unsupported_types_and_still_serves_gi`).
 Not supporting a type is allowed, but the request should be returned with
 P/N = 1 and one of these causes:
@@ -198,7 +180,7 @@ Consequences:
 **[I]** for GI responses (source 3); **[U]** for the value 0 in spontaneous data.
 
 The originator address of the last received I-frame is stored per RTU
-(`iec104rs.py` line 416) and used in everything sent afterwards. Echoing it in
+(`iec104rs.py` line 460) and used in everything sent afterwards. Echoing it in
 the reply to that request is correct. However:
 
 * spontaneous data carries the last requester's address, although that
@@ -347,6 +329,9 @@ client is connected
 (`tests/test_05_flowcontrol.py::test_single_connection_limit`). Redundancy
 groups are therefore not possible.
 
+A client that connects before the previous connection has been accepted is reset
+when the listening socket closes; its next attempt succeeds.
+
 ### B.5 Port number
 
 Port 2404 is the port defined for IEC 104. The simulator lets every RTU listen
@@ -374,7 +359,7 @@ unused.
 ### B.8 End of initialization is sent on every start [checked]
 
 After STARTDT con the server sends `M_EI_NA_1` (type 70 = `0x46`, COT 4 =
-initialized; `iec104rs.py` lines 386-391):
+initialized; `iec104rs.py` lines 431-436):
 
 ```
 68 0E 00 00 00 00 | 46 01 04 00 <CA, 2 octets LE> 00 00 00 00
@@ -441,8 +426,6 @@ roughly 25-50 s on a 16-core host instead of ~3:40 serial. Override with
 simulator process, so a high worker count briefly puts many tkinter windows
 on the X display.
 
-Tests marked *xfail* document known gaps rather than regressions.
-
 ### Tests to review
 
 Judging by their names and the earlier version of this document, these tests
@@ -464,9 +447,10 @@ reviewed.
 | `tests/test_03_clocksync.py` | clock sync (C_CS_NA_1) and CP56 masks |
 | `tests/test_04_commands.py` | commands (C_SC/C_DC/C_RC incl. TA variants) |
 | `tests/test_05_flowcontrol.py` | k-window stall, idle disconnect, single connection, TESTFR |
-| `tests/test_06_unsupported.py` | unimplemented TypeIDs, QDS, end-of-initialization frame, robustness gap |
+| `tests/test_06_unsupported.py` | unimplemented TypeIDs, QDS, end-of-initialization frame, short time-tagged command |
 | `tests/test_07_encodings.py` | codec primitives (CP56, float32, scaling, N(S)/N(R)) |
 | `tests/test_08_multirtu.py` | cross-RTU command feedback (global command mailbox) |
+| `tests/test_09_receive.py` | receive path: split/merged/invalid frames, clean start after reconnect |
 
 Support infrastructure: `tests/proto104.py` (APCI/ASDU codec),
 `tests/harness.py` (isolated simulator processes with generated CSVs),

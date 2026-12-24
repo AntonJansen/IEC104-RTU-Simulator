@@ -67,7 +67,6 @@ import threading
 from os import remove,stat,mkdir,system,name
 from datetime import datetime
 from socket import socket,AF_INET,SOCK_STREAM,SOL_SOCKET,SO_REUSEADDR,SHUT_RDWR,error,timeout,SOCK_DGRAM,gaierror,IPPROTO_TCP,TCP_NODELAY
-from binascii import hexlify
 from signal import signal,SIGTERM
 from struct import unpack,pack
 from select import select
@@ -76,6 +75,7 @@ from time import time,sleep
 from os.path import isfile,getsize
 from csv import reader
 from atexit import register
+from collections import deque
 if name == 'nt':
 	from win32api import SetSystemTime
 else:
@@ -139,7 +139,13 @@ stopsendindex=0
 # iec 104 supported types for index send
 types = [1,3,9,11,13,30,31,34,35,36]
 
-bufsize=100
+bufsize=100		# maximum number of received packets waiting to be processed.
+minapdulen=4		# control field only.
+maxapdulen=253
+# minimum ASDU length in octets that readpacket() needs to decode each type.
+# all other types only need the ASDU header (type, VSQ, COT, org. address, CA).
+asduheaderlen=6
+minasdulen={45:10,46:10,47:10,58:17,59:17,60:17,100:9,103:16}
 mainth=[]
 th=[]
 portnolist=[]
@@ -244,42 +250,71 @@ def closeconn(self,setdisconnet=1):
 			self.conn.close()
 		except (error, OSError, ValueError):
 			pass
-		incseqno(self,'I')
-		if setdisconnet:
-			self.disconnected=1
+		# drop everything which belongs to the closed connection, so it cannot affect the next one.
+		with self.c_rxqueue:
+			self.connid += 1
+			self.rxbuffer=b''
+			self.rxqueue.clear()
+			incseqno(self,'I')
+			if setdisconnet:
+				self.dataactive=0
+				self.disconnected=1
 	return 0
 
-# read data
+# check that a received APDU (without start and length octets) is long enough to be decoded.
+def validapdu(apdu):
+	if apdu[0] & 1:			# S or U format
+		return True
+	asdu=apdu[4:]
+	return len(asdu) >= asduheaderlen and len(asdu) >= minasdulen.get(asdu[0],asduheaderlen)
+
+# read data. TCP is a byte stream: one recv may return part of a packet or several packets.
+# returns 0 if the connection should be closed.
 def readdata(self):
-	global bufsize
-	if self.conn:
-		if (self.wrpointer+1) != self.rdpointer:
-			try:
-				data = self.conn.recv(2)
-				if data:
-					dt = datetime.now()
-					packetlen=b'0'
-					if data[0] == 104:
-						packetlen=data[1]
-					elif data[1] == 104:
-						packetlen=self.conn.recv(1)
-					if packetlen != b'0':
-						data = hexlify(self.conn.recv(packetlen))
-						self.databuffer[self.wrpointer + 1] = [data.decode(), str(dt)]
-						self.c_sentnorec.acquire()
-						self.sentnorec=0
-						self.c_sentnorec.release()
-						self.timeidle=time()
-						if self.wrpointer == (bufsize - 1):
-							self.wrpointer=-1
-						else:
-							self.wrpointer += 1
-					return packetlen
-			except (BlockingIOError, error, OSError, ValueError):
-				pass
+	try:
+		data = self.conn.recv(4096)
+	except (BlockingIOError, InterruptedError):
+		return 1
+	except (error, OSError, ValueError, AttributeError):
+		return 0
+	if not data:
+		return 0
+	self.rxbuffer += data
+	while self.rxbuffer:
+		reason=''
+		if self.rxbuffer[0] != 104:
+			reason='wrong start octet'
+		elif len(self.rxbuffer) < 2:
+			break
+		else:
+			packetlen=self.rxbuffer[1]
+			if packetlen < minapdulen or packetlen > maxapdulen:
+				reason='wrong length ' + str(packetlen)
+			elif len(self.rxbuffer) < packetlen + 2:
+				break			# wait for the rest of the packet.
+			else:
+				apdu=self.rxbuffer[2:packetlen + 2]
+				self.rxbuffer=self.rxbuffer[packetlen + 2:]
+				if not validapdu(apdu):
+					reason='incomplete ASDU'
+				elif len(self.rxqueue) >= bufsize:
+					reason='too many packets waiting'
+		if reason:
+			self.logfhw.write(str(datetime.now()) + ' : Invalid data received (' + reason + ') .. disconnecting ..\n')
+			self.logfilechanged=1
+			return 0
+		self.c_sentnorec.acquire()
+		self.sentnorec=0
+		self.c_sentnorec.release()
+		self.timeidle=time()
+		# S format packets need no further processing.
+		if (apdu[0] & 3) != 1:
+			self.rxqueue.append([apdu.hex(), str(datetime.now())])
+	return 1
 
 def senddata(self,data,addtime=0):
-	while not len(self.ready_to_write):
+	connid=self.connid
+	while not len(self.ready_to_write) and connid == self.connid:
 		pass
 	self.c_senddata.acquire()
 	#while self.insenddata:
@@ -287,7 +322,7 @@ def senddata(self,data,addtime=0):
 	#self.insenddata=1
 	# wait if exceeded k packets send without receive.
 	oktosend = 0
-	while True:
+	while connid == self.connid:		# stop waiting if the connection is closed.
 		self.c_sentnorec.acquire()
 		if self.sentnorec < self.kpackets:
 			oktosend = 1
@@ -295,6 +330,10 @@ def senddata(self,data,addtime=0):
 		if oktosend:
 			break
 	dt = datetime.now()
+	if connid != self.connid or self.disconnected:
+		# the connection this packet was meant for is closed, do not send it to the next one.
+		self.c_senddata.release()
+		return str(dt)
 	if addtime:
 		# prepare CP56Time2a time
 		ml = int((int(dt.second) * 1000) + (int(dt.microsecond) / 1000))
@@ -307,9 +346,13 @@ def senddata(self,data,addtime=0):
 	try:
 		# add seq numbers to data packet if it is I format
 		if (int.from_bytes(data[2:3], byteorder='little') & 1) == 0:
-			data1 = data[0:2] + (self.txlsb*2).to_bytes(1,'little') + self.txmsb.to_bytes(1,'little') + (self.rxlsb*2).to_bytes(1,'little') + self.rxmsb.to_bytes(1,'little') + data[6:]
-			self.conn.sendall(data1)
-			incseqno(self,'TX')
+			# closeconn resets the sequence numbers under the same lock.
+			with self.c_rxqueue:
+				if connid != self.connid:
+					raise ValueError('connection closed')
+				data1 = data[0:2] + (self.txlsb*2).to_bytes(1,'little') + self.txmsb.to_bytes(1,'little') + (self.rxlsb*2).to_bytes(1,'little') + self.rxmsb.to_bytes(1,'little') + data[6:]
+				self.conn.sendall(data1)
+				incseqno(self,'TX')
 			self.c_sentnorec.acquire()
 			self.sentnorec += 1
 			self.c_sentnorec.release()
@@ -367,16 +410,18 @@ def isfloat(i):
 	#return i.replace('+','',1).replace('-','',1).replace('.','',1).isdigit()
 	
 def readpacket(self):
-	global ioacmdv,cmdtype,cmdvalue,cmdtime,cmdrtuno,bufsize,pulsemess,regmess,valuemess
+	global ioacmdv,cmdtype,cmdvalue,cmdtime,cmdrtuno,pulsemess,regmess,valuemess
 	packet=''
 	# read the packet from buffer
-	if self.rdpointer != self.wrpointer:
-		packet, dt=self.databuffer[self.rdpointer+1]
-		seqnotxlsb=int(packet[0:2],16)
-		if self.rdpointer == (bufsize - 1):
-			self.rdpointer=-1
-		else:
-			self.rdpointer += 1
+	with self.c_rxqueue:
+		# after a disconnection wait until readpacketthread initialized the RTU.
+		if self.rxqueue and not self.disconnected:
+			packet, dt=self.rxqueue.popleft()
+			seqnotxlsb=int(packet[0:2],16)
+			# check if it is I format (bit 0=0 of 3rd byte) then increase RX
+			if (seqnotxlsb & 1) == 0:
+				incseqno(self,'RX')
+	if packet:
 		# decode U format packets
 		if packet[0:2] == '07':			# startdt act packet
 			# send startdt con
@@ -410,9 +455,8 @@ def readpacket(self):
 			self.logfhw.write(dt + ' : stopdt act/con done.' + '\n')
 			# initialize
 			initiate(self)
-		# check if it is I format (bit 0=0 of 3rd byte or 4 and 5 digits of databuffer) then increase RX
+		# check if it is I format (bit 0=0 of 3rd byte)
 		if (seqnotxlsb & 1) == 0:
-			incseqno(self,'RX')
 			self.org = packet[14:14+2]		# get org. address
 			# check if required to check filter on same type id and same ioa and same value
 			if len(packet) >= 28:
@@ -1054,7 +1098,7 @@ def ntpthread():
 
 # define iec104 thread
 class iec104thread (threading.Thread):
-	global bufsize,dir
+	global dir
 	def __init__(self, threadID, name, PORT,logfilename,rtuno,iodata):
 		threading.Thread.__init__(self)
 		self.threadID = threadID
@@ -1114,10 +1158,11 @@ class iec104thread (threading.Thread):
 		self.time1=0
 		# timeidle > t3 (time of testfr packet). if not receiving data during timeidle then disconnect.
 		self.timeidle=time()		# after nt3 * t3 disconnect and wait for new connection.
-		self.rdpointer=-1
-		self.wrpointer=-1
-		self.databuffer=[0 for i in range(bufsize+1)]
+		self.rxbuffer=b''		# received octets which are not yet a complete packet.
+		self.rxqueue=deque()		# received packets waiting for readpacket.
+		self.connid=0			# changes when a connection is closed.
 		# thread locks
+		self.c_rxqueue = threading.Lock()
 		self.c_sentnorec = threading.Condition()
 		self.c_senddata = threading.Condition()
 

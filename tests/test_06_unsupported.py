@@ -104,16 +104,16 @@ def test_quality_descriptors_are_always_zero(sim, master):
     assert len(monitoring) == 1
     assert monitoring[0].payload[-1] == 0      # QDS octet
 
-@pytest.mark.xfail(reason='robustness gap: C_*_TA_1 command types (58/59/60) '
-                          'index into the received CP56 payload unconditionally '
-                          'when logging; a frame without it raises ValueError '
-                          'and kills the packet-processing thread (no input '
-                          'validation anywhere) - see notimplemented.md',
-                   strict=False)
-def test_ta_command_without_time_tag_payload_kills_rx_thread(sim, master):
-    """A C_SC_TA_1 command carrying only the QOS octet (no CP56Time2a)
-    crashes the simulator's RX processing: no response at all afterwards."""
+
+def test_ta_command_without_time_tag_closes_connection_only(sim, master, masters):
+    """A C_SC_TA_1 command without its CP56Time2a cannot be decoded: the
+    server closes the connection, and the RTU keeps working afterwards
+    (more malformed frames: tests/test_09_receive.py)."""
     master.send_i(p.build_asdu(p.C_SC_TA_1, p.COT_ACTIVATION, ca=RTUNO,
                                 ioa=2004, payload=b'\x01'))
-    frames = master.collect(timeout=5.0)
-    assert [f for f in frames if f.fmt == 'I'] != []   # fails today -> xfail
+    assert [f for f in master.collect(timeout=5.0) if f.fmt == 'I'] == []
+    assert master.eof
+    master.close()
+    again = masters(sim.port)
+    again.send_u(p.U_STARTDT_ACT)
+    assert [f for f in again.collect(timeout=5.0) if f.fmt == 'U'] != []
