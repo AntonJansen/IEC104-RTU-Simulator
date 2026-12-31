@@ -1,0 +1,35 @@
+# Dependabot version updates for the IEC 104 RTU simulator.
+#
+# The simulator itself is dependency-free (Python standard library only);
+# the managed dependencies are:
+#   * the test packages in requirements-dev.txt (pip ecosystem)
+#   * the GitHub Actions versions used by .github/workflows/ci.yml
+#
+# Dependabot reads this file from the repository's default branch; once it
+# is on main it starts opening update pull requests on the schedule below.
+# Every such PR is validated by the CI workflow (pull_request trigger).
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00" # interpreted as UTC by default
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "deps"

@@ -1,0 +1,40 @@
+# Continuous integration: runs the project's pytest test suite on every push
+# to main and on every pull request (including Dependabot's dependency PRs).
+#
+# The simulator under test is a tkinter GUI application, so on Linux the tests
+# need an X display: they are run under Xvfb (preinstalled on the runner
+# images). Without a display the test suite would skip every test.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14" # the version the project is tested with
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Pre-flight - tkinter works under Xvfb
+        run: xvfb-run -a python -c "import tkinter; tkinter.Tk(); print('tkinter OK')"
+
+      - name: Run test suite
+        run: xvfb-run -a python -m pytest
